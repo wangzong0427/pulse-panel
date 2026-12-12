@@ -2,7 +2,7 @@
 
 Windows x64 · VK03 / MCVKC03 · Rust + Win32
 
-双击 outputs/PulsePanel.exe 启动。默认本地预览，每秒采样一次。选择琥珀青、蓝紫或单色，设置横向或横向翻转，拖动亮度滑块调节像素亮度。设置保存在 exe 旁的 PulsePanel.ini。恢复默认会重置这三项。窗口最小化且未连接时暂停采样。
+从 Releases 下载 Windows x64 ZIP，完整解压后双击 PulsePanel.exe 启动。默认本地预览，每秒采样一次。选择琥珀青、蓝紫或单色，设置横向或横向翻转，拖动亮度滑块调节像素亮度。设置保存在 exe 旁的 PulsePanel.ini。恢复默认会重置这三项。窗口最小化且未连接时暂停采样。
 
 ## 托盘和启动
 
@@ -31,4 +31,17 @@ Windows 提供全机 CPU 负载、各核心报告频率的最大值、物理内�
 - cargo test 运行离线测试。进程冲突测试使用测试进程自身，不需要启动原软件。
 - cargo clippy --all-targets -- -D warnings 检查代码。
 - design/build.ps1 重新生成旧版 HTML 设计稿。实际程序不依赖浏览器。
-- src/usb.rs 和 src/transport.rs 实现硬件连接及帧发送，协议参考见 outputs/protocol.md。outputs/vk03.rs 为早期快照，以 src 下的源码为准。
+- src/usb.rs 和 src/transport.rs 实现硬件连接及帧发送，协议参考见 outputs/protocol.md。
+
+## 自动发布
+
+向 GitHub 推送任意新标签都会触发 Windows x64 构建。普通分支推送和删除标签不会发布。测试和压缩包校验通过后，工作流以原标签创建 GitHub Release，自动生成发布说明，并附上 ZIP 和 SHA-256 校验文件。请使用新标签发布新版本，工作流不会覆盖已有 Release。
+
+例如，确认 main 包含要发布的提交后，可使用以下命令发布 v0.3.0。
+
+```sh
+git tag -a v0.3.0 -m "Pulse Panel v0.3.0"
+git push origin refs/tags/v0.3.0
+```
+
+在 Windows 上使用 PowerShell 7 执行 `./scripts/package.ps1 -Tag local` 可在 dist 目录生成相同结构的安装包，不会创建标签或发布版本。

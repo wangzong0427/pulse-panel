@@ -1,0 +1,38 @@
+name: Release Windows x64
+
+on:
+  push:
+    tags:
+      - '**'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.event.deleted == false
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Test, build and verify Windows package
+        shell: pwsh
+        run: ./scripts/package.ps1 -Tag $env:GITHUB_REF_NAME
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $assets = @(Get-ChildItem -LiteralPath dist -File | ForEach-Object FullName)
+          if ($assets.Count -ne 2) { throw 'Expected a ZIP and its SHA-256 checksum' }
+          gh release create --verify-tag --generate-notes --title "Pulse Panel $env:GITHUB_REF_NAME" -- $env:GITHUB_REF_NAME @assets
+          if ($LASTEXITCODE -ne 0) { throw 'Release publication failed' }
