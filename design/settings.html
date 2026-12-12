@@ -1,0 +1,59 @@
+﻿<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pulse Panel · 屏幕设置</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#101215;color:#f1f2f4;font:14px "Segoe UI","Microsoft YaHei",sans-serif}
+main{width:min(1040px,94%);margin:0 auto 40px}header,section,.row,button,.pair{display:flex;align-items:center}
+header{padding:26px 0;border-bottom:1px solid #303238;gap:13px;font-size:19px;font-weight:600}
+small,span{font-size:13px;color:#a4acb6;font-weight:400}header span,.row span{margin-left:auto}
+h1{font-size:24px;margin:28px 0 5px}h2{font-size:15px;margin:0 0 15px}
+.row{justify-content:space-between}.screen{margin:22px 0 18px;padding:clamp(16px,4vw,42px);background:radial-gradient(#363a40 1px,transparent 1px) 0 0/15px 15px,#1b1d21;border-radius:16px;border:1px solid #31343b}
+canvas{width:100%;display:block;box-shadow:0 0 0 8px #060708,0 0 0 9px #474c54,0 12px 24px #0009;border-radius:6px}
+section{background:#1a1d21;border:1px solid #30343b;border-radius:14px;padding:24px;gap:28px;align-items:stretch}
+article{flex:1}article+article{border-left:1px solid #35383f;padding-left:28px}
+button{cursor:pointer;font:inherit;justify-content:center;background:#252931;color:#d0d4dd;border:1px solid transparent;border-radius:8px;padding:10px 14px;gap:8px}
+button:hover{background:#353942}button[aria-pressed=true]{border-color:#64dac9;background:#19312e;color:#a6f4e7}
+.pair{gap:8px;flex-wrap:wrap}i{display:inline-block;width:14px;height:14px;border-radius:50%;background:linear-gradient(115deg,var(--a) 50%,var(--b) 50%)}
+input{width:100%;accent-color:#60deca;margin:12px 0}footer{margin-top:20px}footer button{background:transparent;color:#9da8b6}
+@media(max-width:820px){section{display:grid}article+article{border:0;padding:0}header span{font-size:11px}}
+</style>
+<main>
+<header><svg width="32" height="32" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#50dfcd"/><path d="M4 16h6l4-9 5 18 4-9h5" stroke="#0b1016" fill="none" stroke-width="2.5"/></svg>Pulse Panel<span>设计预览　 /　 模拟数据</span></header>
+<div class="row"><h1>屏幕设置</h1><span>VK03　 ·　 960 × 360</span></div>
+<small>硬件监控</small>
+<div class="screen"><canvas width="960" height="360" aria-label="CPU、GPU、时间和内存预览"></canvas></div>
+<section>
+<article><h2>主题配色</h2><div class="pair" id="theme">
+<button aria-pressed="true"><i style="--a:#ff814c;--b:#50dfcd"></i>琥珀青</button>
+<button aria-pressed="false"><i style="--a:#79baff;--b:#bb9aff"></i>蓝紫</button>
+<button aria-pressed="false"><i style="--a:#fff;--b:#aaa"></i>单色</button></div></article>
+<article><h2>安装方向</h2><div class="pair" id="angle"><button aria-pressed="true">横向</button><button aria-pressed="false">横向翻转</button></div></article>
+<article><h2 class="row">预览亮度<span id="level">100%</span></h2><input aria-label="亮度" type="range" value="100" min="10" max="100"></article>
+</section>
+<footer class="row"><small>仅在此页面预览，不会更改设备设置。</small><button id="reset">恢复默认</button></footer></main>
+<script>
+const q=s=>document.querySelector(s),canvas=q('canvas'),ctx=canvas.getContext('2d'),img=new Image();
+let theme=0,rot=0;
+const palette=[[[255,129,76],[80,223,205]],[[121,186,255],[187,154,255]],[[245,245,245],[195,201,207]]];
+function draw(){
+ const brightness=q('input').value;
+ q('#level').textContent=brightness+'%';
+ canvas.style.filter='brightness('+brightness+'%)';
+ canvas.style.transform='rotate('+rot*180+'deg)';
+ for(const [id,value] of [['theme',theme],['angle',rot]])Array.from(q('#'+id).children).forEach((b,i)=>b.setAttribute('aria-pressed',String(i===value)));
+ if(!img.naturalWidth)return;
+ ctx.drawImage(img,0,0);
+ if(!theme)return;
+ const frame=ctx.getImageData(0,0,960,360),p=frame.data;
+ for(let i=0;i<p.length;i+=4){
+ const x=i/4%960;if(x>=714)continue;
+ const j=Number(x>=357),f=j?(p[i+1]-p[i]-5)/138:(p[i]-p[i+2]+11)/190;
+ if(f<0.05)continue;
+ for(let k=0;k<3;k++)p[i+k]+=f*(palette[theme][j][k]-palette[0][j][k]);
+ }
+ ctx.putImageData(frame,0,0);
+}
+q('input').oninput=draw;
+q('#reset').onclick=()=>{theme=rot=0;q('input').value=100;draw()};
+for(const id of ['theme','angle'])Array.from(q('#'+id).children).forEach((b,i)=>b.onclick=()=>{if(id==='theme')theme=i;else rot=i;draw()});
+img.onload=draw;img.src='data:image/png;base64,__PREVIEW__';
+</script></html>

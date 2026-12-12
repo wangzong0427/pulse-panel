@@ -1,0 +1,34 @@
+# Pulse Panel
+
+Windows x64 · VK03 / MCVKC03 · Rust + Win32
+
+双击 outputs/PulsePanel.exe 启动。默认本地预览，每秒采样一次。选择琥珀青、蓝紫或单色，设置横向或横向翻转，拖动亮度滑块调节像素亮度。设置保存在 exe 旁的 PulsePanel.ini。恢复默认会重置这三项。窗口最小化且未连接时暂停采样。
+
+## 托盘和启动
+
+关闭或最小化会隐藏到系统托盘，已连接的屏幕继续刷新。左键打开，右键可切换连接、开机启动或彻底退出。托盘添加失败时保持普通窗口行为。打开“开机启动并连接”后，程序用当前用户的 Run 启动项以 --tray 方式登录启动，尝试连接，设备尚未就绪时在前 30 秒内重试。默认关闭。切换程序路径前请先取消启动项。恢复默认只重置显示设置。
+
+## 连接设备
+
+使用原机 libusb0 驱动。先从托盘退出 MythCool，然后在窗口中点击“连接机箱屏”。连接时检查冲突进程、设备标识、芯片、端口、EDID 型号及分辨率，匹配后初始化并发送画面。断开后停止发送，可能保留最后一帧。恢复原软件前先断开连接。尚未目视核对物理屏幕，连接时可能出现短暂黑屏。不要同时启动多个控制程序。
+
+## 读数
+
+Windows 提供全机 CPU 负载、各核心报告频率的最大值、物理内存和本地时间。频率不代表实时有效频率。NVIDIA NVML 读取第一个 GPU 的温度、负载、功耗和核心频率。CPU 功耗由 Windows PDH 的 \Energy Meter(RAPL_Package0_PKG)\Power 采集，毫瓦换算为瓦，不叠加核心分项。温度来自技嘉 EasyTuneEngineService 标记为 CPU 的主板传感器，不等同于逐核温度。缺失或过期时主值回退为负载。负载曲线最多保留 60 个样本。亮度为软件调节，未修改硬件背光等级。未实现触控操作。
+
+## CPU 温度
+
+保留同次构建的 PulsePanel.exe 与 PulsePanel.Sensor.exe 在同一目录。主程序校验组件内容，未知版本不会启动。每次完整退出重启后，点击“启用 CPU 温度监控”，确认 UAC。主程序以普通权限运行，只有传感器组件需要管理员权限。最小化到托盘时无需重复授权。组件按秒读取，主程序退出后跟随退出，不注册新服务。需要现有的技嘉 EasyTuneEngineService 和 .NET Framework 4.x。
+
+## 构建
+
+在本目录使用 Rust 2024 和 Windows MSVC 工具链。依赖 .NET Framework 4.x 的 csc.exe、windows-sys 和 Windows SDK 的 rc.exe，build.rs 生成多尺寸图标并嵌入程序。可用 RC 环境变量指定 rc.exe 路径。
+
+- cargo run --release 启动窗口。
+- cargo run --release -- --snapshot 输出实时数据快照到 outputs/live.bmp 及 outputs/window.bmp，采用短间隔采样。
+- cargo run --release -- --demo 输出模拟画面到 outputs/preview.bmp。
+- cargo test physical_meter -- --ignored --nocapture 实测 CPU 封装功耗。程序未启动时，运行 PulsePanel.exe --check-tray 可测试托盘隐藏和恢复。
+- cargo test 运行离线测试。进程冲突测试使用测试进程自身，不需要启动原软件。
+- cargo clippy --all-targets -- -D warnings 检查代码。
+- design/build.ps1 重新生成旧版 HTML 设计稿。实际程序不依赖浏览器。
+- src/usb.rs 和 src/transport.rs 实现硬件连接及帧发送，协议参考见 outputs/protocol.md。outputs/vk03.rs 为早期快照，以 src 下的源码为准。

@@ -1,0 +1,303 @@
+// Win32 off-screen surface. Draw at 3x, then box-filter into packed BGR.
+use crate::metrics::{Sensor, Snapshot};
+use crate::settings::Settings;
+use std::{ffi::c_void, io, ptr::null_mut};
+type Handle = *mut c_void;
+const S: i32 = 2;
+const BG: u32 = 0x0b1016;
+const FG: u32 = 0xf5f7fa;
+const SOFT: u32 = 0x9aaabc;
+const RULE: u32 = 0x26303a;
+#[link(name = "gdi32")]
+unsafe extern "system" {
+    fn CreateCompatibleDC(src: Handle) -> Handle;
+    fn CreateDIBSection(
+        dc: Handle,
+        info: *const u32,
+        usage: u32,
+        bits: *mut Handle,
+        map: Handle,
+        offset: u32,
+    ) -> Handle;
+    fn SelectObject(dc: Handle, obj: Handle) -> Handle;
+    fn DeleteObject(obj: Handle) -> i32;
+    fn DeleteDC(dc: Handle) -> i32;
+    fn SetBkMode(dc: Handle, mode: i32) -> i32;
+    fn SetTextColor(dc: Handle, color: u32) -> u32;
+    fn TextOutW(dc: Handle, x: i32, y: i32, text: *const u16, len: i32) -> i32;
+    fn CreateFontW(
+        h: i32,
+        w: i32,
+        e: i32,
+        o: i32,
+        weight: i32,
+        i: u32,
+        u: u32,
+        s: u32,
+        c: u32,
+        a: u32,
+        b: u32,
+        q: u32,
+        p: u32,
+        name: *const u16,
+    ) -> Handle;
+    fn GdiFlush() -> i32;
+}
+struct Canvas {
+    dc: Handle,
+    bmp: Handle,
+    old: Handle,
+    bits: *mut u32,
+}
+impl Drop for Canvas {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            DeleteObject(self.bmp);
+            DeleteDC(self.dc);
+        }
+    }
+}
+impl Canvas {
+    fn new() -> io::Result<Self> {
+        let mut bits = null_mut();
+        let info = [40, 1920, (-720i32) as u32, 0x200001, 0, 0, 0, 0, 0, 0];
+        unsafe {
+            let dc = CreateCompatibleDC(null_mut());
+            if dc.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let bmp = CreateDIBSection(dc, info.as_ptr(), 0, &mut bits, null_mut(), 0);
+            if bmp.is_null() {
+                let e = io::Error::last_os_error();
+                DeleteDC(dc);
+                return Err(e);
+            }
+            let old = SelectObject(dc, bmp);
+            SetBkMode(dc, 1);
+            Ok(Self {
+                dc,
+                bmp,
+                old,
+                bits: bits.cast(),
+            })
+        }
+    }
+    fn pixels(&mut self) -> &mut [u32] {
+        unsafe {
+            GdiFlush();
+            std::slice::from_raw_parts_mut(self.bits, 1920 * 720)
+        }
+    }
+    fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: u32) {
+        let p = self.pixels();
+        for j in y * S..(y + h) * S {
+            let i = (j * 1920 + x * S) as usize;
+            p[i..i + (w * S) as usize].fill(c)
+        }
+    }
+    fn text(&mut self, x: i32, y: i32, size: i32, weight: i32, c: u32, t: &str) {
+        let name: Vec<_> = "Segoe UI\0".encode_utf16().collect();
+        let buf: Vec<_> = t.encode_utf16().collect();
+        unsafe {
+            let font = CreateFontW(
+                -size * S,
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                4,
+                0,
+                name.as_ptr(),
+            );
+            let prev = SelectObject(self.dc, font);
+            SetTextColor(self.dc, c.swap_bytes() >> 8);
+            TextOutW(self.dc, x * S, y * S, buf.as_ptr(), buf.len() as i32);
+            SelectObject(self.dc, prev);
+            DeleteObject(font);
+        }
+    }
+    fn chart(&mut self, x: i32, c: u32, v: &[u8]) {
+        if v.len() < 2 {
+            return;
+        }
+        let p = self.pixels();
+        for j in 0..=600 {
+            let t = j as f32 / 600. * (v.len() - 1) as f32;
+            let k = (t as usize).min(v.len() - 2);
+            let a = v[k] as f32;
+            let b = v[k + 1] as f32;
+            let y = 490 - ((a + (b - a) * (t - k as f32)) * 1.5) as i32;
+            for r in y..500 {
+                let alpha = ((500 - r) as f32 / 447.).min(0.32);
+                let mut col = 0;
+                for n in [0, 8, 16] {
+                    let z = ((BG >> n) & 255) as f32;
+                    col |= ((z + (((c >> n) & 255) as f32 - z) * alpha) as u32) << n;
+                }
+                p[(r * 1920 + x * S + j) as usize] = col;
+            }
+            for dx in -3..=3 {
+                for dy in -3..=3 {
+                    if dx * dx + dy * dy <= 9 {
+                        p[((y + dy) * 1920 + x * S + j + dx) as usize] = c;
+                    }
+                }
+            }
+        }
+    }
+    fn sensor(&mut self, x: i32, name: &str, c: u32, m: &Sensor) {
+        for i in 0..3 {
+            self.rect(x + i * 7, 39 - i * 5, 4, 8 + i * 5, c);
+        }
+        self.text(x + 30, 21, 23, 700, FG, name);
+
+        if m.temp.is_none() && m.load.is_some() {
+            self.text(x - 5, 40, 105, 700, FG, &value(m.load));
+            self.text(
+                x + match m.load {
+                    Some(0..=9) => 66,
+                    Some(100) => 186,
+                    _ => 127,
+                },
+                67,
+                35,
+                600,
+                c,
+                "%",
+            );
+            self.text(x + 188, 26, 14, 500, SOFT, "TEMP    -- °C");
+        } else {
+            self.text(x + 211, 27, 14, 600, SOFT, "LOAD");
+            self.text(x + 254, 24, 17, 700, c, &format!("{}%", value(m.load)));
+            self.text(x - 5, 40, 105, 700, FG, &value(m.temp));
+            self.text(
+                x + if m.temp.unwrap_or_default() >= 100 {
+                    186
+                } else {
+                    127
+                },
+                67,
+                35,
+                600,
+                c,
+                "°C",
+            );
+        }
+        for j in 0..3 {
+            self.rect(x, 184 + j * 32, 301, 1, RULE);
+        }
+        self.chart(x, c, &m.history);
+        self.text(x, 268, 14, 600, SOFT, "POWER");
+        self.text(x + 151, 268, 14, 600, SOFT, "CLOCK");
+        self.text(x, 285, 30, 600, FG, &format!("{} W", value(m.watts)));
+        self.text(x + 151, 285, 28, 600, FG, &format!("{} MHz", value(m.mhz)));
+    }
+}
+fn value<T: ToString>(v: Option<T>) -> String {
+    v.map(|v| v.to_string()).unwrap_or_else(|| "--".into())
+}
+pub fn render(m: &Snapshot, options: Settings) -> io::Result<Vec<u8>> {
+    let mut d = Canvas::new()?;
+    d.pixels().fill(BG);
+    for x in [357, 714] {
+        d.rect(x, 30, 1, 300, RULE);
+    }
+    let (a, b) = options.colors();
+    d.sensor(28, "CPU", a, &m.cpu);
+    d.sensor(385, "GPU", b, &m.gpu);
+    d.text(742, 26, 17, 600, SOFT, &m.date);
+    d.text(738, 49, 68, 600, FG, &m.clock);
+    d.rect(742, 154, 189, 1, RULE);
+    d.text(742, 178, 16, 600, SOFT, "MEMORY");
+    let (used, total) = m.memory_gb;
+    let f = (used / total).clamp(0., 1.);
+    d.text(
+        891,
+        177,
+        17,
+        700,
+        FG,
+        &format!("{:.0}%", (f * 100.).round()),
+    );
+    d.text(
+        740,
+        198,
+        if used >= 100. { 34 } else { 47 },
+        600,
+        FG,
+        &format!("{used:.1}"),
+    );
+    d.text(842, 224, 19, 500, SOFT, &format!("/ {total:.0} GB"));
+    for i in 0..27 {
+        d.rect(
+            742 + 7 * i,
+            273,
+            5,
+            22,
+            if (i as f32) < (27. * f).round() {
+                0xd3e0ef
+            } else {
+                RULE
+            },
+        );
+    }
+    d.text(
+        742,
+        306,
+        15,
+        500,
+        SOFT,
+        &format!("{:.1} GB available", total - used),
+    );
+    let p = d.pixels();
+    let mut out = Vec::with_capacity(960 * 360 * 3);
+    for y in 0..360 {
+        for x in 0..960 {
+            let mut acc = [0u32; 3];
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let rgb = p[(y * 2 + dy) * 1920 + x * 2 + dx];
+                    for (i, a) in acc.iter_mut().enumerate() {
+                        *a += (rgb >> (8 * i)) & 255;
+                    }
+                }
+            }
+            out.extend(acc.map(|v| (v * options.brightness as u32 / 400) as u8));
+        }
+    }
+    if options.flip {
+        for i in 0..960 * 180 {
+            for j in 0..3 {
+                out.swap(i * 3 + j, (960 * 360 - 1 - i) * 3 + j)
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[test]
+fn rotation_brightness() {
+    use crate::metrics::{Demo, Metrics};
+    let normal = render(&Demo.sample(), Settings::default()).unwrap();
+    let flipped = render(
+        &Demo.sample(),
+        Settings {
+            flip: true,
+            brightness: 50,
+            theme: 0,
+        },
+    )
+    .unwrap();
+    for (a, b) in normal.chunks_exact(3).zip(flipped.rchunks_exact(3)) {
+        for n in 0..3 {
+            assert_eq!(a[n] / 2, b[n]);
+        }
+    }
+}

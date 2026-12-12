@@ -1,0 +1,730 @@
+use crate::shell;
+use pulse_panel::{
+    display,
+    live::Live,
+    metrics::{Metrics, Snapshot},
+    settings::Settings,
+};
+use std::{
+    io,
+    ptr::{null, null_mut},
+    sync::mpsc::{self, Receiver, SyncSender},
+};
+use windows_sys::{
+    Win32::{
+        Foundation::*,
+        Graphics::{Dwm::*, Gdi::*},
+        System::LibraryLoader::GetModuleHandleW,
+        UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    },
+    core::w,
+};
+const W: i32 = 1040;
+const H: i32 = 746;
+const INK: u32 = 0xf1f2f4;
+const MUTED: u32 = 0xa4acb6;
+const GREEN: u32 = 0x64dac9;
+const BASE: u32 = 0x101215;
+fn rgb(c: u32) -> u32 {
+    c.swap_bytes() >> 8
+}
+fn info(w: i32, h: i32, bits: u16) -> BITMAPINFO {
+    let mut i = BITMAPINFO::default();
+    i.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+    i.bmiHeader.biWidth = w;
+    i.bmiHeader.biHeight = -h;
+    i.bmiHeader.biPlanes = 1;
+    i.bmiHeader.biBitCount = bits;
+    i
+}
+struct Surface {
+    dc: HDC,
+    old: HGDIOBJ,
+    bmp: HBITMAP,
+    bits: *mut u8,
+}
+impl Drop for Surface {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            DeleteObject(self.bmp);
+            DeleteDC(self.dc);
+        }
+    }
+}
+impl Surface {
+    fn new() -> io::Result<Self> {
+        unsafe {
+            let dc = CreateCompatibleDC(null_mut());
+            if dc.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let mut bits = null_mut();
+            let bmp = CreateDIBSection(dc, &info(W, H, 32), 0, &mut bits, null_mut(), 0);
+            if bmp.is_null() {
+                DeleteDC(dc);
+                return Err(io::Error::last_os_error());
+            }
+            let old = SelectObject(dc, bmp);
+            SetBkMode(dc, TRANSPARENT as i32);
+            Ok(Self {
+                dc,
+                old,
+                bmp,
+                bits: bits.cast(),
+            })
+        }
+    }
+    fn box_at(&self, x: i32, y: i32, w: i32, h: i32, r: i32, c: u32) {
+        unsafe {
+            let brush = CreateSolidBrush(rgb(c));
+            let old = SelectObject(self.dc, brush);
+            let pen = SelectObject(self.dc, GetStockObject(NULL_PEN));
+            RoundRect(self.dc, x, y, x + w + 1, y + h + 1, r * 2, r * 2);
+            SelectObject(self.dc, old);
+            SelectObject(self.dc, pen);
+            DeleteObject(brush);
+        }
+    }
+    fn label(&self, x: i32, y: i32, size: i32, color: u32, t: &str) {
+        unsafe {
+            let f = CreateFontW(
+                -size,
+                0,
+                0,
+                0,
+                if size >= 18 { 600 } else { 400 },
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                4,
+                0,
+                if t.is_ascii() {
+                    w!("Segoe UI")
+                } else {
+                    w!("Microsoft YaHei UI")
+                },
+            );
+            let old = SelectObject(self.dc, f);
+            SetTextColor(self.dc, rgb(color));
+            let buf: Vec<u16> = t.encode_utf16().collect();
+            TextOutW(self.dc, x, y, buf.as_ptr(), buf.len() as i32);
+            SelectObject(self.dc, old);
+            DeleteObject(f);
+        }
+    }
+    fn draw(
+        &self,
+        pixels: &[u8],
+        s: Settings,
+        status: &str,
+        active: bool,
+        saved: bool,
+        options: (bool, bool),
+    ) {
+        let (startup, has_temp) = options;
+        self.box_at(0, 0, W, H, 0, BASE);
+        self.box_at(28, 21, 32, 32, 8, GREEN);
+        for (i, h) in [7, 18, 12].into_iter().enumerate() {
+            self.box_at(35 + i as i32 * 7, 46 - h, 4, h, 1, BASE)
+        }
+        self.label(73, 23, 21, INK, "Pulse Panel");
+        self.label(840, 28, 14, MUTED, "VK03     /     960 × 360");
+        self.box_at(28, 72, 984, 1, 0, 0x303238);
+        self.label(28, 88, 24, INK, "屏幕设置");
+        self.label(28, 125, 14, MUTED, "硬件监控");
+        self.box_at(
+            418,
+            94,
+            170,
+            37,
+            8,
+            if has_temp { 0x19312e } else { 0x252931 },
+        );
+        self.label(
+            438,
+            102,
+            14,
+            GREEN,
+            if has_temp {
+                "CPU 温度   ·   已连接"
+            } else {
+                "启用 CPU 温度监控"
+            },
+        );
+        self.label(625, 102, 14, INK, "开机启动并连接");
+        self.box_at(751, 102, 41, 22, 11, if startup { GREEN } else { 0x414953 });
+        self.box_at(
+            if startup { 772 } else { 754 },
+            105,
+            16,
+            16,
+            8,
+            if startup { BASE } else { INK },
+        );
+        self.box_at(831, 101, 1, 24, 0, 0x35383f);
+        self.box_at(877, 108, 8, 8, 4, GREEN);
+        self.label(895, 102, 14, INK, "实时数据  ·  1 秒");
+        self.box_at(16, 155, 1008, 408, 16, 0x1b1d21);
+        for i in 0..67 {
+            for j in 0..27 {
+                if !(1..66).contains(&i) || !(1..26).contains(&j) {
+                    self.box_at(25 + i * 15, 164 + j * 15, 2, 2, 1, 0x44484e)
+                }
+            }
+        }
+        self.box_at(31, 170, 978, 378, 12, 0x474c54);
+        self.box_at(32, 171, 976, 376, 11, 0x060708);
+        assert_eq!(pixels.len(), 960 * 360 * 3);
+        unsafe {
+            StretchDIBits(
+                self.dc,
+                40,
+                179,
+                960,
+                360,
+                0,
+                0,
+                960,
+                360,
+                pixels.as_ptr().cast(),
+                &info(960, 360, 24),
+                0,
+                SRCCOPY,
+            );
+        }
+        self.box_at(16, 580, 1008, 105, 14, 0x1a1d21);
+        for x in [408, 713] {
+            self.box_at(x, 598, 1, 69, 0, 0x35383f)
+        }
+        for (x, t) in [(40, "主题配色"), (436, "安装方向"), (741, "画面亮度")] {
+            self.label(x, 594, 15, INK, t)
+        }
+        for (i, &(x, width, t)) in BUTTONS.iter().enumerate() {
+            let selected = if i < 3 {
+                i == s.theme as usize
+            } else {
+                i == 3 + usize::from(s.flip)
+            };
+            let fg = if selected { GREEN } else { 0xd0d4dd };
+            if selected {
+                self.box_at(x, 625, width, 40, 8, GREEN);
+            }
+            self.box_at(
+                x + 1,
+                626,
+                width - 2,
+                38,
+                7,
+                if selected { 0x19312e } else { 0x252931 },
+            );
+            if i < 3 {
+                let (a, b) = Settings {
+                    theme: i as u8,
+                    ..s
+                }
+                .colors();
+                self.box_at(x + 13, 639, 12, 12, 6, a);
+                self.box_at(x + 21, 639, 12, 12, 6, b);
+            }
+            self.label(
+                x + if i < 3 {
+                    41
+                } else if i == 3 {
+                    36
+                } else {
+                    28
+                },
+                635,
+                15,
+                fg,
+                t,
+            );
+        }
+        self.label(947, 594, 15, GREEN, &format!("{}%", s.brightness));
+        self.box_at(749, 642, 235, 5, 2, 0x444b53);
+        let n = (s.brightness as i32 - 10) * 235 / 90;
+        self.box_at(749, 642, n, 5, 2, GREEN);
+        self.box_at(741 + n, 636, 17, 17, 9, GREEN);
+        self.label(
+            27,
+            705,
+            14,
+            if saved { MUTED } else { 0xff814c },
+            if saved {
+                status
+            } else {
+                "无法保存设置，请检查程序目录的写入权限"
+            },
+        );
+        self.label(760, 705, 14, MUTED, "恢复默认");
+        self.box_at(866, 695, 145, 40, 8, if active { 0x30353d } else { GREEN });
+        self.label(
+            897,
+            705,
+            15,
+            if active { INK } else { BASE },
+            if active {
+                "断开机箱屏"
+            } else {
+                "连接机箱屏"
+            },
+        );
+    }
+}
+const BUTTONS: [(i32, i32, &str); 5] = [
+    (39, 109, "琥珀青"),
+    (156, 100, "蓝紫"),
+    (264, 100, "单色"),
+    (435, 104, "横向"),
+    (547, 135, "横向翻转"),
+];
+const IDLE: &str = "本地预览   ·   关闭窗口后常驻托盘，右键托盘图标可退出";
+pub fn snapshot(p: &[u8], has_temp: bool) -> io::Result<()> {
+    let canvas = Surface::new()?;
+    canvas.draw(
+        p,
+        Settings::load(),
+        IDLE,
+        false,
+        true,
+        (shell::enabled(), has_temp),
+    );
+    unsafe {
+        GdiFlush();
+        crate::bitmap(
+            "window",
+            W,
+            H,
+            std::slice::from_raw_parts(canvas.bits, (W * H * 4) as usize),
+        )
+    }
+}
+struct App {
+    surface: Surface,
+    settings: Settings,
+    live: Live,
+    data: Snapshot,
+    status: String,
+    saved: bool,
+    startup: bool,
+    tray: bool,
+    taskbar: u32,
+    retries: u8,
+    temp_pending: u8,
+    dragging: bool,
+    link: Option<(SyncSender<Vec<u8>>, Receiver<String>)>,
+}
+impl App {
+    fn toggle_startup(&mut self) {
+        match shell::toggle() {
+            Ok(v) => self.startup = v,
+            Err(e) => self.status = format!("启动项设置失败  {e}"),
+        }
+    }
+    fn switch_link(&mut self) {
+        if self.link.take().is_some() {
+            self.retries = 0;
+            self.status = IDLE.into()
+        } else {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let (st, sr) = mpsc::channel();
+            std::thread::spawn(move || crate::usb::start(rx, st));
+            self.link = Some((tx, sr));
+            self.status = "正在检查机箱屏…".into();
+        }
+    }
+
+    fn redraw(&mut self, h: HWND) {
+        if let Some((_, rx)) = &self.link {
+            while let Ok(s) = rx.try_recv() {
+                self.status = s;
+            }
+        }
+        if let Ok(p) = display::render(&self.data, self.settings) {
+            if !self.dragging
+                && let Some((tx, _)) = &self.link
+                && let Err(mpsc::TrySendError::Disconnected(_)) = tx.try_send(p.clone())
+                && let Some((_, rx)) = self.link.take()
+            {
+                while let Ok(msg) = rx.try_recv() {
+                    self.status = msg;
+                }
+            }
+            if unsafe { IsWindowVisible(h) } == 0 && self.tray {
+                return;
+            }
+            self.surface.draw(
+                &p,
+                self.settings,
+                &self.status,
+                self.link.is_some(),
+                self.saved,
+                (self.startup, self.data.cpu.temp.is_some()),
+            );
+            unsafe {
+                InvalidateRect(h, null(), 0);
+            }
+        }
+    }
+    fn click(&mut self, x: i32, y: i32) {
+        if (90..135).contains(&y) && (615..803).contains(&x) {
+            self.toggle_startup()
+        } else if (625..665).contains(&y) {
+            for (i, &(l, w, _)) in BUTTONS.iter().enumerate() {
+                if (l..l + w).contains(&x) {
+                    if i < 3 {
+                        self.settings.theme = i as u8
+                    } else {
+                        self.settings.flip = i == 4
+                    }
+                }
+            }
+            if (738..999).contains(&x) {
+                self.dragging = true;
+                self.slide(x)
+            }
+        } else if (695..736).contains(&y) {
+            if (750..850).contains(&x) {
+                self.settings = Settings::default()
+            }
+            if (866..1012).contains(&x) {
+                self.switch_link();
+            }
+        }
+    }
+    fn slide(&mut self, x: i32) {
+        self.settings.brightness = (10 + ((x - 749) * 90 + 117) / 235).clamp(10, 100) as u8;
+    }
+}
+unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
+    unsafe {
+        if msg == WM_NCCREATE {
+            SetWindowLongPtrW(
+                h,
+                GWLP_USERDATA,
+                (*(l as *const CREATESTRUCTW)).lpCreateParams as isize,
+            );
+        }
+        let ptr = GetWindowLongPtrW(h, GWLP_USERDATA) as *mut App;
+        if ptr.is_null() {
+            return DefWindowProcW(h, msg, w, l);
+        }
+        let mut r = RECT::default();
+        GetClientRect(h, &mut r);
+        let x = (l as i16 as i32) * W / r.right.max(1);
+        let y = (l >> 16) as i16 as i32 * H / r.bottom.max(1);
+        match msg {
+            shell::RESTORE => {
+                ShowWindow(h, SW_RESTORE);
+                SetForegroundWindow(h);
+                (*ptr).startup = shell::enabled();
+                (*ptr).redraw(h);
+            }
+            WM_CLOSE if (*ptr).tray => {
+                ShowWindow(h, SW_HIDE);
+            }
+            WM_SYSCOMMAND if (w as u32 & 0xfff0) == SC_MINIMIZE && (*ptr).tray => {
+                ShowWindow(h, SW_HIDE);
+            }
+            shell::TRAY => {
+                let choice = match l as u32 {
+                    WM_LBUTTONUP => 1,
+                    WM_RBUTTONUP => shell::menu(h, (*ptr).link.is_some(), (*ptr).startup),
+                    _ => 0,
+                };
+                match choice {
+                    1 => {
+                        PostMessageW(h, shell::RESTORE, 0, 0);
+                    }
+                    2 => {
+                        (*ptr).switch_link();
+                        (*ptr).redraw(h);
+                    }
+                    3 => {
+                        (*ptr).toggle_startup();
+                        (*ptr).redraw(h);
+                    }
+                    4 => {
+                        DestroyWindow(h);
+                    }
+                    _ => {}
+                }
+            }
+            m if m != 0 && m == (*ptr).taskbar => {
+                (*ptr).tray = shell::notify(h, true);
+                if !(*ptr).tray {
+                    ShowWindow(h, SW_SHOW);
+                }
+            }
+
+            WM_CREATE => {
+                let a = &mut *ptr;
+                a.redraw(h);
+                SetTimer(h, 1, 1000, None);
+            }
+            WM_TIMER => {
+                let a = &mut *ptr;
+                if a.retries > 0 {
+                    if a.status.contains("已连接") {
+                        a.retries = 0;
+                    } else {
+                        a.retries -= 1;
+                        if a.link.is_none()
+                            && a.retries.is_multiple_of(5)
+                            && (a.status.contains("未找到") || a.status.contains("无法枚举"))
+                        {
+                            a.switch_link();
+                        }
+                    }
+                }
+                if (IsWindowVisible(h) == 0 || IsIconic(h) != 0) && a.link.is_none() {
+                    return 0;
+                }
+                a.data = a.live.sample();
+                if a.temp_pending > 0 {
+                    a.temp_pending -= 1;
+                    if a.temp_pending == 0 && a.data.cpu.temp.is_none() {
+                        a.status =
+                            "未读取到 CPU 温度，请确认技嘉 EasyTune 服务正常运行后重试".into()
+                    }
+                }
+                if a.status.starts_with("正在读取技嘉") && a.data.cpu.temp.is_some() {
+                    a.temp_pending = 0;
+                    a.status = if a.link.is_some() {
+                        "已连接 MCVKC03   ·   正在同步画面".into()
+                    } else {
+                        IDLE.into()
+                    };
+                }
+                a.redraw(h);
+            }
+            WM_LBUTTONDOWN
+                if (418..588).contains(&x)
+                    && (94..131).contains(&y)
+                    && (*ptr).data.cpu.temp.is_none() =>
+            {
+                if let Err(e) = shell::start_sensor(h) {
+                    (*ptr).status = format!("温度读取未启动  {e}");
+                } else {
+                    (*ptr).temp_pending = 15;
+                    (*ptr).status = "正在读取技嘉主板 CPU 传感器…".into();
+                }
+                (*ptr).redraw(h);
+            }
+            WM_LBUTTONDOWN => {
+                let a = &mut *ptr;
+                let old = a.settings;
+                a.click(x, y);
+                if old != a.settings && !a.dragging {
+                    a.saved = a.settings.save().is_ok()
+                }
+                a.redraw(h);
+                if a.dragging {
+                    SetCapture(h);
+                }
+            }
+            WM_MOUSEMOVE if (*ptr).dragging => {
+                let a = &mut *ptr;
+                a.slide(x);
+                a.redraw(h);
+            }
+            WM_LBUTTONUP | WM_CAPTURECHANGED if (*ptr).dragging => {
+                let a = &mut *ptr;
+                a.dragging = false;
+                a.saved = a.settings.save().is_ok();
+                a.redraw(h);
+                ReleaseCapture();
+            }
+            WM_ERASEBKGND => return 1,
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let dc = BeginPaint(h, &mut ps);
+                SetStretchBltMode(dc, HALFTONE);
+                SetBrushOrgEx(dc, 0, 0, null_mut());
+                StretchBlt(
+                    dc,
+                    0,
+                    0,
+                    r.right,
+                    r.bottom,
+                    (*ptr).surface.dc,
+                    0,
+                    0,
+                    W,
+                    H,
+                    SRCCOPY,
+                );
+                EndPaint(h, &ps);
+            }
+            WM_DESTROY => {
+                shell::notify(h, false);
+                KillTimer(h, 1);
+                PostQuitMessage(0);
+            }
+            _ => return DefWindowProcW(h, msg, w, l),
+        }
+        0
+    }
+}
+pub fn run() -> io::Result<()> {
+    unsafe {
+        SetProcessDPIAware();
+        let tray_start = std::env::args().nth(1).as_deref() == Some("--tray");
+        let name = w!("PulsePanel.VK03.v2");
+        let existing = FindWindowW(name, null());
+        if !existing.is_null() {
+            if std::env::args().nth(1).as_deref() == Some("--check-tray") {
+                return Err(io::Error::other("existing instance"));
+            }
+            if !tray_start {
+                PostMessageW(existing, shell::RESTORE, 0, 0);
+            }
+            return Ok(());
+        }
+        let mut live = Live::default();
+        std::thread::sleep(std::time::Duration::from_millis(110));
+        let mut app = Box::new(App {
+            surface: Surface::new()?,
+            settings: Settings::load(),
+            data: live.sample(),
+            live,
+            status: IDLE.into(),
+            saved: true,
+            startup: shell::enabled(),
+            tray: false,
+            taskbar: 0,
+            retries: 0,
+            temp_pending: 0,
+            dragging: false,
+            link: None,
+        });
+        let instance = GetModuleHandleW(null());
+
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(proc),
+            lpszClassName: name,
+            hInstance: instance,
+            hIcon: shell::icon(GetSystemMetrics(SM_CXICON)),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            ..Default::default()
+        };
+        if RegisterClassW(&wc) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let scale = ((GetSystemMetrics(SM_CYSCREEN) - 110) as f32 / H as f32)
+            .min((GetSystemMetrics(SM_CXSCREEN) - 60) as f32 / W as f32)
+            .min(1.);
+        let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        let mut r = RECT {
+            right: (W as f32 * scale) as i32,
+            bottom: (H as f32 * scale) as i32,
+            ..Default::default()
+        };
+        AdjustWindowRect(&mut r, style, 0);
+        let h = CreateWindowExW(
+            0,
+            name,
+            w!("Pulse Panel"),
+            style,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            r.right - r.left,
+            r.bottom - r.top,
+            null_mut(),
+            null_mut(),
+            instance,
+            (&mut *app as *mut App).cast(),
+        );
+        if h.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        DwmSetWindowAttribute(
+            h,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            (&1i32 as *const i32).cast(),
+            4,
+        );
+        SendMessageW(
+            h,
+            WM_SETICON,
+            ICON_SMALL as usize,
+            shell::icon(GetSystemMetrics(SM_CXSMICON)) as isize,
+        );
+        app.taskbar = RegisterWindowMessageW(w!("TaskbarCreated"));
+        app.tray = shell::notify(h, true);
+        if tray_start {
+            app.retries = 30;
+        }
+        if tray_start || std::env::args().nth(1).as_deref() == Some("--connect") {
+            app.switch_link();
+            app.redraw(h);
+        }
+        if !tray_start || !app.tray {
+            ShowWindow(h, SW_SHOW);
+        }
+        if std::env::args().nth(1).as_deref() == Some("--check-tray") {
+            let added = app.tray && !shell::icon(16).is_null() && !shell::icon(32).is_null();
+            if added {
+                SendMessageW(h, WM_CLOSE, 0, 0);
+            }
+            let hidden = IsWindowVisible(h) == 0;
+            if added {
+                SendMessageW(h, shell::RESTORE, 0, 0);
+            }
+            let visible = IsWindowVisible(h) != 0;
+            DestroyWindow(h);
+            if !added || !hidden || !visible {
+                return Err(io::Error::other("tray self-check failed"));
+            }
+            return Ok(());
+        }
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn controls() {
+        let mut a = App {
+            surface: Surface::new().unwrap(),
+            settings: Settings::default(),
+            data: pulse_panel::metrics::Demo.sample(),
+            live: Live::default(),
+            status: String::new(),
+            saved: true,
+            startup: shell::enabled(),
+            tray: false,
+            taskbar: 0,
+            retries: 0,
+            temp_pending: 0,
+            dragging: false,
+            link: None,
+        };
+        a.click(192, 640);
+        a.click(601, 635);
+        a.click(749, 638);
+        assert_eq!(
+            a.settings,
+            Settings {
+                theme: 1,
+                flip: true,
+                brightness: 10
+            }
+        );
+        a.slide(1008);
+        assert_eq!(a.settings.brightness, 100);
+        a.click(775, 705);
+        assert_eq!(a.settings, Settings::default());
+    }
+}

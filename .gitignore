@@ -1,0 +1,8 @@
+/target/
+/work/
+*.bmp
+/outputs/*.ini
+/outputs/*.exe
+/outputs/*.png
+/outputs/settings.html
+/outputs/vk03.rs
