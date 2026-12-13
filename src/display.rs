@@ -1,6 +1,8 @@
 // Win32 off-screen surface. Draw at 2x, then box-filter into packed BGR.
 use crate::metrics::{Sensor, Snapshot};
 use crate::settings::Settings;
+mod music;
+pub use music::render_music;
 use std::{ffi::c_void, io, ptr::null_mut};
 type Handle = *mut c_void;
 const S: i32 = 2;
@@ -303,6 +305,9 @@ pub fn render(m: &Snapshot, options: Settings) -> io::Result<Vec<u8>> {
         d.text(774, y - 3, 25, 600, FG, &n);
         right(&mut d, y + 4, 17, 600, SOFT, unit);
     }
+    finish(d, options)
+}
+fn finish(mut d: Canvas, options: Settings) -> io::Result<Vec<u8>> {
     let p = d.pixels();
     let mut out = Vec::with_capacity(960 * 360 * 3);
     for y in 0..360 {

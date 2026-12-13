@@ -316,6 +316,8 @@ pub fn snapshot(p: &[u8], has_temp: bool) -> io::Result<()> {
     }
 }
 struct App {
+    hwnd: usize,
+    music: pulse_panel::music::Monitor,
     surface: Surface,
     settings: Settings,
     live: Live,
@@ -344,7 +346,8 @@ impl App {
         } else {
             let (tx, rx) = mpsc::sync_channel(1);
             let (st, sr) = mpsc::channel();
-            std::thread::spawn(move || crate::usb::start(rx, st));
+            let hwnd = self.hwnd;
+            std::thread::spawn(move || crate::usb::start(rx, st, hwnd));
             self.link = Some((tx, sr));
             self.status = "正在检查机箱屏…".into();
         }
@@ -356,7 +359,11 @@ impl App {
                 self.status = s;
             }
         }
-        if let Ok(p) = display::render(&self.data, self.settings) {
+        let frame = match &self.music.page {
+            Some(page) => display::render_music(page, &self.data.clock, self.settings),
+            None => display::render(&self.data, self.settings),
+        };
+        if let Ok(p) = frame {
             if !self.dragging
                 && let Some((tx, _)) = &self.link
                 && let Err(mpsc::TrySendError::Disconnected(_)) = tx.try_send(p.clone())
@@ -387,6 +394,10 @@ impl App {
         }
     }
     fn click(&mut self, x: i32, y: i32) {
+        if (40..1000).contains(&x) && (179..539).contains(&y) {
+            self.music.button(x - 40, y - 179, self.settings.flip);
+            return;
+        }
         if (90..135).contains(&y) && (615..803).contains(&x) {
             self.toggle_startup()
         } else if (625..665).contains(&y) {
@@ -478,11 +489,32 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
             }
 
             WM_CREATE => {
+                (*ptr).hwnd = h as usize;
                 let a = &mut *ptr;
                 a.redraw(h);
                 SetTimer(h, 1, 1000, None);
+                SetTimer(h, 2, 50, None);
             }
-            WM_TIMER => {
+            crate::touch::PRESS => {
+                let a = &mut *ptr;
+                if a.link.is_some() && w < 960 && (0..360).contains(&l) {
+                    a.music.button(w as i32, l as i32, a.settings.flip);
+                }
+            }
+            WM_TIMER if w == 2 => {
+                let a = &mut *ptr;
+                if (IsWindowVisible(h) == 0 || IsIconic(h) != 0) && a.link.is_none() {
+                    KillTimer(h, 2);
+                    return 0;
+                }
+                if a.music.poll(false) {
+                    a.redraw(h)
+                }
+                if !a.music.active() {
+                    KillTimer(h, 2);
+                }
+            }
+            WM_TIMER if w == 1 => {
                 let a = &mut *ptr;
                 if a.retries > 0 {
                     if a.status.contains("已连接") {
@@ -503,6 +535,10 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
                 }
                 let was_enabled = a.live.game.active();
                 a.data = a.live.sample();
+                a.music.poll(true);
+                if a.music.active() {
+                    SetTimer(h, 2, 50, None);
+                }
                 if was_enabled && !a.live.game.active() {
                     a.status = "游戏帧率采集已停止，请重新启用并允许管理员授权".into();
                 }
@@ -600,6 +636,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
             WM_DESTROY => {
                 shell::notify(h, false);
                 KillTimer(h, 1);
+                KillTimer(h, 2);
                 PostQuitMessage(0);
             }
             _ => return DefWindowProcW(h, msg, w, l),
@@ -625,6 +662,8 @@ pub fn run() -> io::Result<()> {
         let mut live = Live::default();
         std::thread::sleep(std::time::Duration::from_millis(110));
         let mut app = Box::new(App {
+            hwnd: 0,
+            music: Default::default(),
             surface: Surface::new()?,
             settings: Settings::load(),
             data: live.sample(),
@@ -746,6 +785,8 @@ mod tests {
     fn controls() {
         let mut a = App {
             surface: Surface::new().unwrap(),
+            hwnd: 0,
+            music: Default::default(),
             settings: Settings::default(),
             data: pulse_panel::metrics::Demo.sample(),
             live: Live::default(),

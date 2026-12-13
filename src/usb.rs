@@ -61,7 +61,7 @@ fn check_process(target: &str) -> Result<()> {
         Ok(())
     }
 }
-struct Hid {
+pub(crate) struct Hid {
     h: Handle,
     len: usize,
 }
@@ -78,6 +78,9 @@ fn valid_edid(e: &[u8; 128]) -> bool {
 }
 impl Hid {
     fn open() -> Result<Self> {
+        Self::device(false)
+    }
+    pub(crate) fn device(touch: bool) -> Result<Self> {
         unsafe {
             let mut guid = std::mem::zeroed();
             HidD_GetHidGuid(&mut guid);
@@ -93,20 +96,31 @@ impl Hid {
             for path in paths.split(|&v| v == 0) {
                 if !String::from_utf16_lossy(path)
                     .to_ascii_lowercase()
-                    .contains("vid_345f&pid_9132&mi_00")
+                    .contains(if touch {
+                        "vid_374a&pid_a401"
+                    } else {
+                        "vid_345f&pid_9132&mi_00"
+                    })
                 {
                     continue;
                 }
                 let h = CreateFileW(
                     path.as_ptr(),
-                    GENERIC_READ | GENERIC_WRITE,
+                    if touch {
+                        GENERIC_READ
+                    } else {
+                        GENERIC_READ | GENERIC_WRITE
+                    },
                     FILE_SHARE_READ | FILE_SHARE_WRITE,
                     null(),
                     OPEN_EXISTING,
-                    0,
+                    if touch { FILE_FLAG_OVERLAPPED } else { 0 },
                     null_mut(),
                 );
                 if h == INVALID_HANDLE_VALUE {
+                    if touch {
+                        return Err(io::Error::last_os_error());
+                    }
                     continue;
                 }
                 let h = Handle(h);
@@ -117,17 +131,59 @@ impl Hid {
                 }
                 let ok = HidP_GetCaps(data, &mut caps);
                 HidD_FreePreparsedData(data);
-                if ok == HIDP_STATUS_SUCCESS && (8..=65).contains(&caps.FeatureReportByteLength) {
+                let len = if touch {
+                    caps.InputReportByteLength
+                } else {
+                    caps.FeatureReportByteLength
+                };
+                if ok == HIDP_STATUS_SUCCESS
+                    && (if touch {
+                        (31..=65).contains(&len)
+                    } else {
+                        (8..=65).contains(&len)
+                    })
+                {
                     if found.is_some() {
                         return Err(err("存在多个匹配的控制接口，已停止连接"));
                     }
                     found = Some(Self {
                         h,
-                        len: caps.FeatureReportByteLength as usize,
+                        len: len as usize,
                     });
                 }
             }
             found.ok_or_else(|| err("未找到可用的 VK03 HID 控制接口"))
+        }
+    }
+    pub(crate) fn report(&self, buf: &mut [u8; 65], stop: &Receiver<()>) -> Option<usize> {
+        use windows_sys::Win32::System::IO::*;
+        let mut op = OVERLAPPED::default();
+        let mut n = 0;
+        unsafe {
+            // Exactly one operation per dedicated handle. Drain before freeing op or buf.
+            if ReadFile(
+                self.h.0,
+                buf.as_mut_ptr(),
+                self.len as u32,
+                null_mut(),
+                &mut op,
+            ) == 0
+                && GetLastError() != ERROR_IO_PENDING
+            {
+                return None;
+            }
+            loop {
+                if GetOverlappedResultEx(self.h.0, &op, &mut n, 250, 0) != 0 {
+                    return Some(n as usize);
+                }
+                if GetLastError() != WAIT_TIMEOUT
+                    || stop.try_recv() != Err(std::sync::mpsc::TryRecvError::Empty)
+                {
+                    CancelIoEx(self.h.0, &op);
+                    GetOverlappedResult(self.h.0, &op, &mut n, 1);
+                    return None;
+                }
+            }
         }
     }
     fn send(&self, b: &[u8]) -> Result<()> {
@@ -347,7 +403,7 @@ impl Panel for Usb {
         Ok(())
     }
 }
-fn stream(rx: &Receiver<Vec<u8>>, tx: &Sender<String>) -> Result<()> {
+fn stream(rx: &Receiver<Vec<u8>>, tx: &Sender<String>, hwnd: usize) -> Result<()> {
     let mut u = Usb::open()?;
     let Ok(first) = rx.recv() else { return Ok(()) };
     if tx.send("已核对 MCVKC03，正在初始化…".into()).is_err() {
@@ -364,23 +420,30 @@ fn stream(rx: &Receiver<Vec<u8>>, tx: &Sender<String>) -> Result<()> {
         return Err(e);
     }
     let _ = tx.send("已连接 MCVKC03   ·   正在同步画面".into());
+    let _touch = crate::touch::listen(hwnd);
     for frame in rx {
         check_owner()?;
         stream.submit(&mut u, &frame)?;
     }
     Ok(())
 }
-pub fn start(rx: Receiver<Vec<u8>>, tx: Sender<String>) {
+pub fn start(rx: Receiver<Vec<u8>>, tx: Sender<String>, hwnd: usize) {
     static BUSY: AtomicBool = AtomicBool::new(false);
     if BUSY.swap(true, Ordering::AcqRel) {
         let _ = tx.send("连接尚未释放，请稍后重试".into());
         return;
     }
-    let r = stream(&rx, &tx);
+    let r = stream(&rx, &tx, hwnd);
     BUSY.store(false, Ordering::Release);
     if let Err(e) = r {
         let _ = tx.send(format!("本地预览   ·   {e}"));
     }
+}
+#[test]
+#[ignore = "requires VK03 touch device"]
+fn open_digitizer() {
+    let d = Hid::device(true).unwrap();
+    eprintln!("report={}", d.len);
 }
 #[test]
 fn edid_guard() {

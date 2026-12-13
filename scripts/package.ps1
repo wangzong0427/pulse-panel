@@ -23,12 +23,13 @@ try {
     Copy-Item -LiteralPath "$bin/pulse-panel.exe" -Destination "$stage/PulsePanel.exe"
     Copy-Item -LiteralPath $sensors[0] -Destination $stage
     Copy-Item -LiteralPath README.md -Destination $stage
+    Copy-Item -LiteralPath THIRD-PARTY.txt -Destination $stage
 
     $safeTag = ($Tag -replace '[^a-zA-Z0-9._-]', '-')
     $safeTag = $safeTag.Substring(0, [Math]::Min(80, $safeTag.Length))
     $name = "PulsePanel-$safeTag-windows-x64.zip"
     $zip = Join-Path $PWD "dist/$name"
-    $files = @('PulsePanel.exe', 'PulsePanel.Sensor.exe', 'README.md')
+    $files = @('PulsePanel.exe', 'PulsePanel.Sensor.exe', 'README.md', 'THIRD-PARTY.txt')
     $paths = @($files | ForEach-Object { Join-Path $stage $_ })
     Compress-Archive -LiteralPath $paths -DestinationPath $zip -Force
     $check = Join-Path $stage 'verify'

@@ -4,6 +4,8 @@
 /outputs/*.ini
 /outputs/*.exe
 /outputs/*.png
+/outputs/lyrics/cache/
+/outputs/THIRD-PARTY.txt
 /outputs/settings.html
 /outputs/vk03.rs
 /dist/

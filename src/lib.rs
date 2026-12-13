@@ -1,6 +1,7 @@
 #[cfg(windows)]
 pub mod display;
 pub mod metrics;
+pub mod music;
 pub mod protocol;
 pub mod transport;
 

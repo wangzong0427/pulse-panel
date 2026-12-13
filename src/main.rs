@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 mod shell;
+mod touch;
 mod ui;
 mod usb;
 use pulse_panel::{
@@ -47,6 +48,14 @@ fn main() -> io::Result<()> {
             })
         }
         Some("--demo") => {
+            let mut song = pulse_panel::music::Page::demo();
+            song.position = 91600;
+            bitmap(
+                "music",
+                960,
+                360,
+                &pulse_panel::display::render_music(&song, "21:36", Settings::default())?,
+            )?;
             let mut game = Demo.sample();
             game.fps = Some(pulse_panel::metrics::Fps {
                 current: 144,
