@@ -12,7 +12,7 @@ using System.Security.Principal;
 
 [assembly: AssemblyTitle("Pulse Panel CPU temperature")]
 [assembly: AssemblyProduct("Pulse Panel")]
-[assembly: AssemblyVersion("0.4.0.0")]
+[assembly: AssemblyVersion("0.4.1.0")]
 class CpuMonitor {
     const string Prefix = "Gigabyte.EnvironmentControl.Common.HardwareMonitor.";
     static int Main(string[] args) {

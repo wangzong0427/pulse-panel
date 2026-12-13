@@ -7,15 +7,21 @@ try {
     $targetDir = Join-Path $PWD 'target'
     cargo test --locked --target $target --target-dir $targetDir
     if ($LASTEXITCODE -ne 0) { throw 'Tests failed' }
-    cargo build --locked --release --target $target --target-dir $targetDir
+    $messages = cargo build --locked --release --target $target --target-dir $targetDir --message-format=json-render-diagnostics
     if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+
+    # Use the exact OUT_DIR embedded by include_bytes!, even on a cached build.
+    $sensors = @($messages | ConvertFrom-Json | Where-Object reason -eq 'build-script-executed' |
+        ForEach-Object { Join-Path $_.out_dir 'PulsePanel.Sensor.exe' } |
+        Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
+    if ($sensors.Count -ne 1) { throw 'Expected one matching sensor build output' }
 
     $bin = Join-Path $targetDir "$target/release"
     $stage = Join-Path $targetDir "package-$([guid]::NewGuid().ToString('N'))"
     $null = New-Item -Type Directory -Path $stage
     $null = New-Item -Type Directory -Path dist -Force
     Copy-Item -LiteralPath "$bin/pulse-panel.exe" -Destination "$stage/PulsePanel.exe"
-    Copy-Item -LiteralPath "$bin/PulsePanel.Sensor.exe" -Destination $stage
+    Copy-Item -LiteralPath $sensors[0] -Destination $stage
     Copy-Item -LiteralPath README.md -Destination $stage
 
     $safeTag = ($Tag -replace '[^a-zA-Z0-9._-]', '-')

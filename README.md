@@ -50,11 +50,11 @@ Windows 提供全机 CPU 负载、各核心报告频率的最大值、物理内�
 
 向 GitHub 推送任意新标签都会触发 Windows x64 构建。普通分支推送和删除标签不会发布。测试和压缩包校验通过后，工作流以原标签创建 GitHub Release，自动生成发布说明，并附上 ZIP 和 SHA-256 校验文件。请使用新标签发布新版本，工作流不会覆盖已有 Release。
 
-例如，确认 main 包含要发布的提交后，可使用以下命令发布 v0.4.0。
+例如，确认 main 包含要发布的提交后，可使用以下命令发布 v0.4.1。
 
 ```sh
-git tag -a v0.4.0 -m "Pulse Panel v0.4.0"
-git push origin refs/tags/v0.4.0
+git tag -a v0.4.1 -m "Pulse Panel v0.4.1"
+git push origin refs/tags/v0.4.1
 ```
 
 在 Windows 上使用 PowerShell 7 执行 `./scripts/package.ps1 -Tag local` 可在 dist 目录生成相同结构的安装包，不会创建标签或发布版本。
