@@ -5,10 +5,18 @@ pub struct Sensor {
     pub mhz: Option<u16>,
     pub history: Vec<u8>,
 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fps {
+    pub current: u16,
+    pub average: u16,
+    pub low: Option<u16>,
+}
 pub struct Snapshot {
     pub cpu: Sensor,
     pub gpu: Sensor,
     pub memory_gb: (f32, f32),
+    pub network: Option<(f64, f64)>,
+    pub fps: Option<Fps>,
     pub clock: String,
     pub date: String,
 }
@@ -42,6 +50,8 @@ impl Metrics for Demo {
                 ],
             },
             memory_gb: (13.6, 32.0),
+            network: Some((32_500_000., 820_000.)),
+            fps: None,
             clock: "20:48".into(),
             date: "SAT   /   DEC 12".into(),
         }

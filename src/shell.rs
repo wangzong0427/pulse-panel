@@ -156,20 +156,45 @@ fn quoting() {
     assert!(s.starts_with('"') && s.ends_with("\" --tray\0"));
 }
 
-pub fn start_sensor(h: HWND) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
+fn sensor_path() -> io::Result<std::path::PathBuf> {
     let path = std::env::current_exe()?.with_file_name("PulsePanel.Sensor.exe");
     if std::fs::read(&path)?
         != include_bytes!(concat!(env!("OUT_DIR"), "/PulsePanel.Sensor.exe")).as_slice()
     {
         return Err(io::Error::other("请使用与主程序同版本的温度组件"));
     }
+    Ok(path)
+}
+pub fn start_sensor(h: HWND) -> io::Result<()> {
+    launch_helper(h, sensor_path()?, std::process::id().to_string())
+}
+
+// The elevated FPS helper can start the matching temperature component
+// under its own token. Both components follow the lifetime of the UI.
+pub fn spawn_sensor(parent: u32) -> io::Result<()> {
+    std::process::Command::new(sensor_path()?)
+        .arg(parent.to_string())
+        .spawn()?;
+    Ok(())
+}
+
+pub fn start_fps(h: HWND, with_temperature: bool) -> io::Result<()> {
+    let mode = if with_temperature {
+        "--monitors"
+    } else {
+        "--fps"
+    };
+    launch_helper(
+        h,
+        std::env::current_exe()?,
+        format!("{mode} {}", std::process::id()),
+    )
+}
+
+fn launch_helper(h: HWND, path: std::path::PathBuf, args: String) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
     let p: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    let arg: Vec<u16> = std::process::id()
-        .to_string()
-        .encode_utf16()
-        .chain([0])
-        .collect();
+    let arg: Vec<u16> = args.encode_utf16().chain([0]).collect();
     let ret = unsafe {
         ShellExecuteW(
             h,

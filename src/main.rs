@@ -34,12 +34,34 @@ fn bitmap(name: &str, w: i32, h: i32, pixels: &[u8]) -> io::Result<()> {
 }
 fn main() -> io::Result<()> {
     match std::env::args().nth(1).as_deref() {
-        Some("--demo") => bitmap(
-            "preview",
-            960,
-            360,
-            &render(&Demo.sample(), Settings::default())?,
-        ),
+        Some(mode @ ("--fps" | "--monitors")) => {
+            let pid = std::env::args()
+                .nth(2)
+                .and_then(|p| p.parse().ok())
+                .ok_or(io::ErrorKind::InvalidInput)?;
+            pulse_panel::game::run(pid, || {
+                if mode == "--monitors" {
+                    // A missing sensor must not disable game detection.
+                    let _ = shell::spawn_sensor(pid);
+                }
+            })
+        }
+        Some("--demo") => {
+            let mut game = Demo.sample();
+            game.fps = Some(pulse_panel::metrics::Fps {
+                current: 144,
+                average: 138,
+                low: Some(96),
+            });
+            game.network = Some((1_260_000., 146_000.));
+            bitmap("game", 960, 360, &render(&game, Settings::default())?)?;
+            bitmap(
+                "preview",
+                960,
+                360,
+                &render(&Demo.sample(), Settings::default())?,
+            )
+        }
         Some("--snapshot") => {
             let mut live = Live::default();
             for _ in 0..12 {

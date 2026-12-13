@@ -123,9 +123,9 @@ impl Surface {
         status: &str,
         active: bool,
         saved: bool,
-        options: (bool, bool),
+        options: (bool, bool, bool),
     ) {
-        let (startup, has_temp) = options;
+        let (startup, has_temp, fps) = options;
         self.box_at(0, 0, W, H, 0, BASE);
         self.box_at(28, 21, 32, 32, 8, GREEN);
         for (i, h) in [7, 18, 12].into_iter().enumerate() {
@@ -136,6 +136,18 @@ impl Surface {
         self.box_at(28, 72, 984, 1, 0, 0x303238);
         self.label(28, 88, 24, INK, "屏幕设置");
         self.label(28, 125, 14, MUTED, "硬件监控");
+        self.box_at(230, 94, 170, 37, 8, if fps { 0x19312e } else { 0x252931 });
+        self.label(
+            250,
+            102,
+            14,
+            GREEN,
+            if fps {
+                "游戏帧率   ·   已启用"
+            } else {
+                "启用游戏帧率监控"
+            },
+        );
         self.box_at(
             418,
             94,
@@ -291,7 +303,7 @@ pub fn snapshot(p: &[u8], has_temp: bool) -> io::Result<()> {
         IDLE,
         false,
         true,
-        (shell::enabled(), has_temp),
+        (shell::enabled(), has_temp, false),
     );
     unsafe {
         GdiFlush();
@@ -363,7 +375,11 @@ impl App {
                 &self.status,
                 self.link.is_some(),
                 self.saved,
-                (self.startup, self.data.cpu.temp.is_some()),
+                (
+                    self.startup,
+                    self.data.cpu.temp.is_some(),
+                    self.live.game.active(),
+                ),
             );
             unsafe {
                 InvalidateRect(h, null(), 0);
@@ -482,9 +498,14 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
                     }
                 }
                 if (IsWindowVisible(h) == 0 || IsIconic(h) != 0) && a.link.is_none() {
+                    a.live.game.pause();
                     return 0;
                 }
+                let was_enabled = a.live.game.active();
                 a.data = a.live.sample();
+                if was_enabled && !a.live.game.active() {
+                    a.status = "游戏帧率采集已停止，请重新启用并允许管理员授权".into();
+                }
                 if a.temp_pending > 0 {
                     a.temp_pending -= 1;
                     if a.temp_pending == 0 && a.data.cpu.temp.is_none() {
@@ -492,13 +513,29 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
                             "未读取到 CPU 温度，请确认技嘉 EasyTune 服务正常运行后重试".into()
                     }
                 }
-                if a.status.starts_with("正在读取技嘉") && a.data.cpu.temp.is_some() {
+                if a.data.cpu.temp.is_some() {
                     a.temp_pending = 0;
+                }
+                if a.status.starts_with("正在读取技嘉") && a.data.cpu.temp.is_some() {
                     a.status = if a.link.is_some() {
                         "已连接 MCVKC03   ·   正在同步画面".into()
                     } else {
                         IDLE.into()
                     };
+                }
+                a.redraw(h);
+            }
+            WM_LBUTTONDOWN if (230..400).contains(&x) && (94..131).contains(&y) => {
+                let a = &mut *ptr;
+                if a.live.game.active() {
+                    a.live.game.stop();
+                    a.data.fps = None;
+                    a.status = "已关闭游戏帧率监控".into();
+                } else if let Err(e) = a.live.game.start(|| shell::start_fps(h, false)) {
+                    a.live.game.stop();
+                    a.status = format!("帧率监控未启动  {e}");
+                } else {
+                    a.status = "正在检测前台游戏   ·   再次点击可关闭帧率监控".into();
                 }
                 a.redraw(h);
             }
@@ -682,6 +719,17 @@ pub fn run() -> io::Result<()> {
             }
             return Ok(());
         }
+        let need_temperature = app.data.cpu.temp.is_none();
+        match app
+            .live
+            .game
+            .start(|| shell::start_fps(h, need_temperature))
+        {
+            Ok(()) if need_temperature => app.temp_pending = 15,
+            Ok(()) => {}
+            Err(e) => app.status = format!("监控未启动，可点击上方按钮重试  {e}"),
+        }
+        app.redraw(h);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);

@@ -111,6 +111,8 @@ fn frequency() -> Option<u16> {
         .filter(|f| *f != 0)
 }
 pub struct Live {
+    network: crate::network::Network,
+    pub game: crate::game::Monitor,
     meter: Option<crate::power::PackagePower>,
     gpu: Option<Nvidia>,
     prev: Option<(u64, u64)>,
@@ -120,6 +122,8 @@ pub struct Live {
 impl Default for Live {
     fn default() -> Self {
         Self {
+            network: Default::default(),
+            game: Default::default(),
             gpu: Nvidia::open(),
             meter: crate::power::PackagePower::open(),
             prev: ticks(),
@@ -185,6 +189,8 @@ impl Metrics for Live {
                 ((mem.ullTotalPhys - mem.ullAvailPhys) as f32 / gb),
                 mem.ullTotalPhys as f32 / gb,
             ),
+            network: self.network.sample(),
+            fps: self.game.sample(),
             clock: format!("{:02}:{:02}", time.wHour, time.wMinute),
             date: format!("{day}   /   {month} {:02}", time.wDay),
         }

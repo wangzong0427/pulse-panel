@@ -1,4 +1,4 @@
-// Win32 off-screen surface. Draw at 3x, then box-filter into packed BGR.
+// Win32 off-screen surface. Draw at 2x, then box-filter into packed BGR.
 use crate::metrics::{Sensor, Snapshot};
 use crate::settings::Settings;
 use std::{ffi::c_void, io, ptr::null_mut};
@@ -41,6 +41,7 @@ unsafe extern "system" {
         p: u32,
         name: *const u16,
     ) -> Handle;
+    fn SetTextAlign(dc: Handle, align: u32) -> u32;
     fn GdiFlush() -> i32;
 }
 struct Canvas {
@@ -203,6 +204,30 @@ impl Canvas {
 fn value<T: ToString>(v: Option<T>) -> String {
     v.map(|v| v.to_string()).unwrap_or_else(|| "--".into())
 }
+fn speed(v: f64) -> (String, &'static str) {
+    let (n, unit) = if v >= 1e9 {
+        (v / 1e9, "GB/s")
+    } else if v >= 1e6 {
+        (v / 1e6, "MB/s")
+    } else {
+        (v / 1e3, "KB/s")
+    };
+    let digits = if n == 0. || n >= 100. {
+        0
+    } else if n >= 10. {
+        1
+    } else {
+        2
+    };
+    (format!("{n:.digits$}"), unit)
+}
+#[test]
+fn rate_units() {
+    assert_eq!(speed(820000.), ("820".into(), "KB/s"));
+    assert_eq!(speed(32500000.), ("32.5".into(), "MB/s"));
+    assert_eq!(speed(1260000.), ("1.26".into(), "MB/s"));
+    assert_eq!(speed(1e9), ("1.00".into(), "GB/s"));
+}
 pub fn render(m: &Snapshot, options: Settings) -> io::Result<Vec<u8>> {
     let mut d = Canvas::new()?;
     d.pixels().fill(BG);
@@ -212,50 +237,72 @@ pub fn render(m: &Snapshot, options: Settings) -> io::Result<Vec<u8>> {
     let (a, b) = options.colors();
     d.sensor(28, "CPU", a, &m.cpu);
     d.sensor(385, "GPU", b, &m.gpu);
-    d.text(742, 26, 17, 600, SOFT, &m.date);
-    d.text(738, 49, 68, 600, FG, &m.clock);
-    d.rect(742, 154, 189, 1, RULE);
-    d.text(742, 178, 16, 600, SOFT, "MEMORY");
+    if let Some(f) = m.fps {
+        d.text(
+            739,
+            10,
+            if f.current >= 1000 { 49 } else { 65 },
+            700,
+            FG,
+            &f.current.to_string(),
+        );
+        d.text(870, 39, 24, 700, b, "FPS");
+        d.text(742, 88, 14, 600, SOFT, "AVG");
+        d.text(837, 88, 14, 600, SOFT, "1% LOW");
+        d.text(741, 103, 29, 600, FG, &f.average.to_string());
+        d.text(836, 103, 29, 600, FG, &value(f.low));
+    } else {
+        d.text(742, 29, 17, 600, SOFT, &m.date);
+        d.text(738, 51, 68, 700, FG, &m.clock);
+    }
+    d.rect(742, 151, 189, 1, RULE);
+    d.text(742, 162, 15, 600, SOFT, "MEMORY");
     let (used, total) = m.memory_gb;
-    let f = (used / total).clamp(0., 1.);
+    let fraction = (used / total).clamp(0., 1.);
+    let percent = (fraction * 100.).round();
     d.text(
-        891,
-        177,
-        17,
-        700,
-        FG,
-        &format!("{:.0}%", (f * 100.).round()),
-    );
-    d.text(
-        740,
-        198,
-        if used >= 100. { 34 } else { 47 },
+        741,
+        179,
+        if used >= 100. { 23 } else { 30 },
         600,
         FG,
         &format!("{used:.1}"),
     );
-    d.text(842, 224, 19, 500, SOFT, &format!("/ {total:.0} GB"));
     for i in 0..27 {
         d.rect(
-            742 + 7 * i,
-            273,
+            742 + i * 7,
+            223,
             5,
-            22,
-            if (i as f32) < (27. * f).round() {
+            10,
+            if (i as f32) < (fraction * 27.).round() {
                 0xd3e0ef
             } else {
                 RULE
             },
         );
     }
-    d.text(
-        742,
-        306,
-        15,
-        500,
-        SOFT,
-        &format!("{:.1} GB available", total - used),
-    );
+    d.rect(742, 251, 189, 1, RULE);
+    let right = |d: &mut Canvas, y, size, weight, color, s: &str| unsafe {
+        let prev = SetTextAlign(d.dc, 2);
+        d.text(931, y, size, weight, color, s);
+        SetTextAlign(d.dc, prev);
+    };
+    right(&mut d, 160, 17, 700, FG, &format!("{percent:.0}%"));
+    right(&mut d, 190, 18, 600, SOFT, &format!("/ {total:.0} GB"));
+    for (y, dir, color, rate) in [
+        (266, 1, b, m.network.map(|v| v.0)),
+        (302, -1, a, m.network.map(|v| v.1)),
+    ] {
+        d.rect(750, y + 6, 2, 17, color);
+        for i in 0..8 {
+            let tip = y + 13 + dir * (8 - i);
+            d.rect(750 - i, tip, 2, 3, color);
+            d.rect(750 + i, tip, 2, 3, color);
+        }
+        let (n, unit) = rate.map(speed).unwrap_or(("--".into(), ""));
+        d.text(774, y - 3, 25, 600, FG, &n);
+        right(&mut d, y + 4, 17, 600, SOFT, unit);
+    }
     let p = d.pixels();
     let mut out = Vec::with_capacity(960 * 360 * 3);
     for y in 0..360 {
