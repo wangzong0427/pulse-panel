@@ -100,15 +100,34 @@ impl Trace {
             Ok(trace)
         }
     }
-    pub fn capture(&self, active: bool) -> io::Result<()> {
-        let action = if active {
-            EVENT_CONTROL_CODE_ENABLE_PROVIDER
+    pub fn capture(&self, pid: u32) -> io::Result<()> {
+        // ETW copies the filter during EnableTraceEx2. Reapply it even when
+        // switching directly between two games. The callback still rejects
+        // events queued before the switch.
+        let mut filter = EVENT_FILTER_DESCRIPTOR {
+            Ptr: std::ptr::from_ref(&pid) as u64,
+            Size: size_of::<u32>() as u32,
+            Type: EVENT_FILTER_TYPE_PID,
+        };
+        let params = ENABLE_TRACE_PARAMETERS {
+            Version: ENABLE_TRACE_PARAMETERS_VERSION_2,
+            EnableFilterDesc: &mut filter,
+            FilterDescCount: 1,
+            ..Default::default()
+        };
+        let (action, parameters) = if pid != 0 {
+            (
+                EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+                std::ptr::from_ref(&params),
+            )
         } else {
-            EVENT_CONTROL_CODE_DISABLE_PROVIDER
+            (EVENT_CONTROL_CODE_DISABLE_PROVIDER, null())
         };
         for provider in [DXGI, D3D9] {
             // Both providers publish Present events under keyword Events (2).
-            check(unsafe { EnableTraceEx2(self.session, &provider, action, 5, 2, 0, 0, null()) })?;
+            check(unsafe {
+                EnableTraceEx2(self.session, &provider, action, 5, 2, 0, 0, parameters)
+            })?;
         }
         Ok(())
     }

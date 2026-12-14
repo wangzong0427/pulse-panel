@@ -156,19 +156,20 @@ pub fn run(pid: u32, on_ready: impl FnOnce()) -> io::Result<()> {
         let session = trace::Trace::start(&ctx)?;
         let reader = session.reader();
         let worker = scope.spawn(move || trace::consume(reader));
-        let mut capturing = false;
+        let mut capturing = 0;
         while !worker.is_finished() {
             let target = s.target.load(SeqCst);
             if target == STOP {
                 break;
             }
-            if (target != 0) != capturing {
-                session.capture(target != 0)?;
-                capturing = target != 0;
+            let target = target as u32;
+            if target != capturing {
+                session.capture(target)?;
+                capturing = target;
             }
             {
                 let mut frames = ctx.frames.lock().unwrap();
-                frames.target(target as u32);
+                frames.target(target);
                 let value = frames.read(micros()).map_or(0, pack);
                 s.reading.store(value, SeqCst);
                 s.heartbeat.store(unsafe { GetTickCount64() }, SeqCst);

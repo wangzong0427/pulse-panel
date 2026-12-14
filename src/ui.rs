@@ -1,14 +1,11 @@
+mod sampler;
 use crate::{
     shell,
     usb::{self, Event},
 };
-use pulse_panel::{
-    display,
-    live::Live,
-    metrics::{Metrics, Snapshot},
-    settings::Settings,
-};
+use pulse_panel::{display, game, metrics::Snapshot, settings::Settings};
 use std::{
+    borrow::Cow,
     io,
     ptr::{null, null_mut},
     sync::mpsc::{self, Receiver, SyncSender},
@@ -345,9 +342,11 @@ const RESUME_DELAY: u8 = 2;
 struct App {
     hwnd: usize,
     music: pulse_panel::music::Monitor,
+    music_renderer: display::MusicRenderer,
     surface: Surface,
     settings: Settings,
-    live: Live,
+    sampler: sampler::Sampler,
+    game: game::Monitor,
     data: Snapshot,
     status: LinkStatus,
     notice: Option<String>,
@@ -491,37 +490,63 @@ impl App {
         self.retries -= 1;
         self.link.is_none() && self.retries.is_multiple_of(5)
     }
+    fn accept_sample(&mut self, mut snapshot: Snapshot) {
+        // FPS is maintained by the UI and can change while the worker runs.
+        snapshot.fps = self.data.fps;
+        self.data = snapshot;
+        if self.data.cpu.temp.is_some() {
+            self.temp_pending = 0;
+            if self.notice.as_deref() == Some(READING_TEMP) {
+                self.notice = None;
+            }
+        } else if self.temp_pending > 0 {
+            self.temp_pending -= 1;
+            if self.temp_pending == 0
+                && (self.notice.as_deref() == Some(READING_TEMP)
+                    || !matches!(self.status, LinkStatus::Failed(_)))
+            {
+                self.notice =
+                    Some("未读取到 CPU 温度，请确认技嘉 EasyTune 服务正常运行后重试".into());
+            }
+        }
+    }
     fn redraw(&mut self, h: HWND) {
         self.poll_link();
+        let wants_link = self.wants_link();
         let frame = match &self.music.page {
-            Some(page) => display::render_music(page, &self.data.clock, self.settings),
-            None => display::render(&self.data, self.settings),
+            Some(page) => self
+                .music_renderer
+                .render(page, &self.data.clock, self.settings)
+                .map(Cow::Borrowed),
+            None => {
+                self.music_renderer = Default::default();
+                display::render(&self.data, self.settings).map(Cow::Owned)
+            }
         };
         if let Ok(p) = frame {
+            if unsafe { IsWindowVisible(h) } != 0 || !self.tray {
+                self.surface.draw(
+                    &p,
+                    self.settings,
+                    self.notice
+                        .as_deref()
+                        .unwrap_or_else(|| self.status.label()),
+                    wants_link,
+                    self.saved,
+                    (
+                        self.startup,
+                        self.data.cpu.temp.is_some(),
+                        self.game.active(),
+                    ),
+                );
+                unsafe {
+                    InvalidateRect(h, null(), 0);
+                }
+            }
             if !self.dragging
                 && let Some((tx, _)) = &self.link
             {
-                let _ = tx.try_send(p.clone());
-            }
-            if unsafe { IsWindowVisible(h) } == 0 && self.tray {
-                return;
-            }
-            self.surface.draw(
-                &p,
-                self.settings,
-                self.notice
-                    .as_deref()
-                    .unwrap_or_else(|| self.status.label()),
-                self.wants_link(),
-                self.saved,
-                (
-                    self.startup,
-                    self.data.cpu.temp.is_some(),
-                    self.live.game.active(),
-                ),
-            );
-            unsafe {
-                InvalidateRect(h, null(), 0);
+                let _ = tx.try_send(p.into_owned());
             }
         }
     }
@@ -679,49 +704,51 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
                     a.start_link();
                 }
                 if (IsWindowVisible(h) == 0 || IsIconic(h) != 0) && a.link.is_none() {
-                    a.live.game.pause();
+                    a.game.pause();
+                    a.music_renderer = Default::default();
                     return 0;
                 }
-                let was_enabled = a.live.game.active();
-                a.data = a.live.sample();
-                a.music.poll(true);
+                let was_enabled = a.game.active();
+                a.data.fps = a.game.sample();
+                let changed = a.music.poll(true);
                 if a.music.active() {
                     SetTimer(h, 2, 50, None);
                 }
-                if was_enabled
-                    && !a.live.game.active()
-                    && !matches!(a.status, LinkStatus::Failed(_))
-                {
+                if was_enabled && !a.game.active() && !matches!(a.status, LinkStatus::Failed(_)) {
                     a.notice = Some("游戏帧率采集已停止，请重新启用并允许管理员授权".into());
                 }
-                if a.temp_pending > 0 {
-                    a.temp_pending -= 1;
-                    if a.temp_pending == 0
-                        && a.data.cpu.temp.is_none()
-                        && (a.notice.as_deref() == Some(READING_TEMP)
-                            || !matches!(a.status, LinkStatus::Failed(_)))
-                    {
-                        a.notice = Some(
-                            "未读取到 CPU 温度，请确认技嘉 EasyTune 服务正常运行后重试".into(),
-                        );
-                    }
+                // A full message queue may have dropped the READY notification.
+                // Pick up that result here. Keep FPS responsive if a driver stalls.
+                let missed = a.sampler.take();
+                let requested = a.sampler.request(a.hwnd);
+                if let Some(snapshot) = missed {
+                    a.accept_sample(snapshot);
+                    a.redraw(h);
+                } else if changed || !requested {
+                    a.redraw(h);
                 }
-                if a.data.cpu.temp.is_some() {
-                    a.temp_pending = 0;
+            }
+            sampler::READY => {
+                let a = &mut *ptr;
+                let Some(snapshot) = a.sampler.take() else {
+                    return 0;
+                };
+                if a.paused != 0
+                    || ((IsWindowVisible(h) == 0 || IsIconic(h) != 0) && a.link.is_none())
+                {
+                    return 0;
                 }
-                if a.notice.as_deref() == Some(READING_TEMP) && a.data.cpu.temp.is_some() {
-                    a.notice = None;
-                }
+                a.accept_sample(snapshot);
                 a.redraw(h);
             }
             WM_LBUTTONDOWN if (230..400).contains(&x) && (94..131).contains(&y) => {
                 let a = &mut *ptr;
-                if a.live.game.active() {
-                    a.live.game.stop();
+                if a.game.active() {
+                    a.game.stop();
                     a.data.fps = None;
                     a.notice = Some("已关闭游戏帧率监控".into());
-                } else if let Err(e) = a.live.game.start(|| shell::start_fps(h, false)) {
-                    a.live.game.stop();
+                } else if let Err(e) = a.game.start(|| shell::start_fps(h, false)) {
+                    a.game.stop();
                     a.notice = Some(format!("帧率监控未启动  {e}"));
                 } else {
                     a.notice = Some("正在检测前台游戏   ·   再次点击可关闭帧率监控".into());
@@ -814,15 +841,16 @@ pub fn run() -> io::Result<()> {
             }
             return Ok(());
         }
-        let mut live = Live::default();
-        std::thread::sleep(std::time::Duration::from_millis(110));
+        let (sampler, data) = sampler::Sampler::start()?;
         let mut app = Box::new(App {
             hwnd: 0,
             music: Default::default(),
+            music_renderer: Default::default(),
             surface: Surface::new()?,
             settings: Settings::load(),
-            data: live.sample(),
-            live,
+            data,
+            sampler,
+            game: Default::default(),
             status: LinkStatus::Idle,
             notice: None,
             saved: true,
@@ -918,11 +946,7 @@ pub fn run() -> io::Result<()> {
             return Ok(());
         }
         let need_temperature = app.data.cpu.temp.is_none();
-        match app
-            .live
-            .game
-            .start(|| shell::start_fps(h, need_temperature))
-        {
+        match app.game.start(|| shell::start_fps(h, need_temperature)) {
             Ok(()) if need_temperature => app.temp_pending = 15,
             Ok(()) => {}
             Err(e) if !matches!(app.status, LinkStatus::Failed(_)) => {
@@ -943,14 +967,17 @@ pub fn run() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pulse_panel::metrics::Metrics;
     fn test_app() -> App {
         App {
             surface: Surface::new().unwrap(),
             hwnd: 0,
             music: Default::default(),
+            music_renderer: Default::default(),
             settings: Settings::default(),
             data: pulse_panel::metrics::Demo.sample(),
-            live: Live::default(),
+            sampler: sampler::Sampler::start().unwrap().0,
+            game: Default::default(),
             status: LinkStatus::Idle,
             notice: None,
             saved: true,
@@ -965,6 +992,28 @@ mod tests {
             dragging: false,
             link: None,
         }
+    }
+    #[test]
+    fn background_reading_preserves_current_fps_and_temperature_status() {
+        use pulse_panel::metrics::{Demo, Fps};
+        let mut a = test_app();
+        let fps = Some(Fps {
+            current: 120,
+            average: 115,
+            low: Some(87),
+        });
+        a.data.fps = fps;
+        a.temp_pending = 15;
+        a.notice = Some(READING_TEMP.into());
+        a.accept_sample(Demo.sample());
+        assert_eq!(a.data.fps, fps);
+        assert!(a.notice.is_none());
+        assert_eq!(a.temp_pending, 0);
+        a.data.fps = None;
+        let mut stale = Demo.sample();
+        stale.fps = fps;
+        a.accept_sample(stale);
+        assert!(a.data.fps.is_none());
     }
     #[test]
     fn suspend_and_cancelled_shutdown_restore_only_requested_links() {

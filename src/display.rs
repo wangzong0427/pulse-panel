@@ -2,7 +2,7 @@
 use crate::metrics::{Sensor, Snapshot};
 use crate::settings::Settings;
 mod music;
-pub use music::render_music;
+pub use music::{MusicRenderer, render_music};
 use std::{ffi::c_void, io, ptr::null_mut};
 type Handle = *mut c_void;
 const S: i32 = 2;
@@ -308,30 +308,29 @@ pub fn render(m: &Snapshot, options: Settings) -> io::Result<Vec<u8>> {
     finish(d, options)
 }
 fn finish(mut d: Canvas, options: Settings) -> io::Result<Vec<u8>> {
-    let p = d.pixels();
-    let mut out = Vec::with_capacity(960 * 360 * 3);
-    for y in 0..360 {
-        for x in 0..960 {
-            let mut acc = [0u32; 3];
-            for dy in 0..2 {
-                for dx in 0..2 {
-                    let rgb = p[(y * 2 + dy) * 1920 + x * 2 + dx];
-                    for (i, a) in acc.iter_mut().enumerate() {
-                        *a += (rgb >> (8 * i)) & 255;
-                    }
-                }
-            }
-            out.extend(acc.map(|v| (v * options.brightness as u32 / 400) as u8));
-        }
-    }
-    if options.flip {
-        for i in 0..960 * 180 {
-            for j in 0..3 {
-                out.swap(i * 3 + j, (960 * 360 - 1 - i) * 3 + j)
-            }
-        }
-    }
+    let mut out = vec![0; 960 * 360 * 3];
+    pack(&mut d, options, &mut out, (0, 0));
     Ok(out)
+}
+
+// Box filter the changed rectangle from (left, top) to the bottom right.
+// Write directly in display order so flipping doesn't need a second pass.
+fn pack(d: &mut Canvas, options: Settings, out: &mut [u8], (left, top): (usize, usize)) {
+    let brightness = u32::from(options.brightness);
+    for (y, rows) in d.pixels().chunks_exact(1920 * 2).enumerate().skip(top) {
+        let (a, b) = rows.split_at(1920);
+        let dst_y = if options.flip { 359 - y } else { y };
+        let dst = &mut out[dst_y * 2880..(dst_y + 1) * 2880];
+        for x in left..960 {
+            let i = x * 2;
+            let j = if options.flip { 959 - x } else { x } * 3;
+            for (channel, byte) in dst[j..j + 3].iter_mut().enumerate() {
+                let extract = |v: u32| (v >> (channel * 8)) & 255;
+                let sum = extract(a[i]) + extract(a[i + 1]) + extract(b[i]) + extract(b[i + 1]);
+                *byte = (sum * brightness / 400) as u8;
+            }
+        }
+    }
 }
 
 #[test]

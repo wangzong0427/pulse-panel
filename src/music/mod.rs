@@ -77,7 +77,7 @@ impl Page {
         }
         (464. * (self.position as f64 / self.duration as f64).min(1.)) as i32
     }
-    fn same_frame(&self, other: &Self) -> bool {
+    pub(crate) fn same_frame(&self, other: &Self) -> bool {
         self.title == other.title
             && self.artist == other.artist
             && self.playing == other.playing
@@ -347,6 +347,7 @@ impl Player {
 struct Sample {
     when: Instant,
     page: Option<Page>,
+    player_found: bool,
     rate: f64,
 }
 impl Sample {
@@ -410,12 +411,14 @@ impl Default for Monitor {
                     legacy::read(command)
                 };
                 let rate = input.as_ref().and_then(|r| r.rate).unwrap_or(1.);
+                let player_found = input.is_some();
                 let now = Instant::now();
                 let page = player.update(input, now);
                 if results
                     .send(Sample {
                         when: now,
                         page,
+                        player_found,
                         rate,
                     })
                     .is_err()
@@ -440,11 +443,23 @@ impl Monitor {
         self.page.is_some() || self.pending
     }
     pub fn poll(&mut self, heartbeat: bool) -> bool {
-        while let Ok(sample) = self.rx.try_recv() {
-            self.sample = Some(sample);
-            self.pending = false;
+        loop {
+            match self.rx.try_recv() {
+                Ok(sample) => {
+                    self.sample = Some(sample);
+                    self.pending = false;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.pending = false;
+                    self.sample = None;
+                    break;
+                }
+            }
         }
-        let now = Instant::now();
+        self.update(heartbeat, Instant::now())
+    }
+    fn update(&mut self, heartbeat: bool, now: Instant) -> bool {
         let page = self.sample.as_ref().and_then(|s| s.at(now));
         let changed = match (&self.page, &page) {
             (None, None) => false,
@@ -452,14 +467,17 @@ impl Monitor {
             _ => true,
         };
         self.page = page;
-        let interval = match self.page.as_ref() {
-            Some(p) if !p.estimated => Duration::from_millis(200),
-            _ => Duration::from_secs(1),
-        };
-        let due = if self.page.is_none() {
-            heartbeat
-        } else {
-            now.duration_since(self.requested) >= interval
+        let elapsed = now.duration_since(self.requested);
+        let due = match &self.page {
+            Some(p) if !p.estimated => elapsed >= Duration::from_millis(200),
+            Some(_) => elapsed >= Duration::from_secs(1),
+            // Keep looking for resume every heartbeat if a paused player
+            // is present. Enumerating all audio endpoints is costly when idle.
+            None => {
+                heartbeat
+                    && (self.sample.as_ref().is_some_and(|s| s.player_found)
+                        || elapsed >= Duration::from_secs(3))
+            }
         };
         if !self.pending && due && self.tx.try_send(Request::Poll).is_ok() {
             self.pending = true;
@@ -644,11 +662,52 @@ fn compensation_only_advances_lyrics() {
     assert_eq!(page.progress_pixels(), (95950 * 464) / 224000);
 }
 #[test]
+fn idle_backoff_preserves_resume_and_playback_rates() {
+    let t = Instant::now();
+    for (page, player_found, due_ms) in [
+        (None, false, 3000),
+        (None, true, 1000),
+        (Some(Page::demo()), true, 200),
+        (
+            Some(Page {
+                estimated: true,
+                ..Page::demo()
+            }),
+            true,
+            1000,
+        ),
+    ] {
+        let (tx, requests) = mpsc::sync_channel(4);
+        let mut monitor = Monitor {
+            tx,
+            rx: mpsc::channel().1,
+            sample: Some(Sample {
+                when: t,
+                page,
+                player_found,
+                rate: 1.,
+            }),
+            page: None,
+            requested: t,
+            pending: false,
+        };
+        for ms in (50..due_ms).step_by(50) {
+            monitor.update(ms % 1000 == 0, t + Duration::from_millis(ms));
+            assert!(requests.try_recv().is_err());
+        }
+        monitor.update(due_ms % 1000 == 0, t + Duration::from_millis(due_ms));
+        assert!(matches!(requests.try_recv(), Ok(Request::Poll)));
+        monitor.update(true, t + Duration::from_secs(6));
+        assert!(requests.try_recv().is_err());
+    }
+}
+#[test]
 fn timeline_at_render() {
     let t = Instant::now();
     let mut s = Sample {
         when: t,
         page: Some(Page::demo()),
+        player_found: true,
         rate: 1.0,
     };
     assert_eq!(

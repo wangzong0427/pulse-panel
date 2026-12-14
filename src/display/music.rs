@@ -1,6 +1,6 @@
-use super::{Canvas, FG, Settings, finish};
+use super::{Canvas, FG, Settings, finish, pack};
 use crate::music::Page;
-use std::io;
+use std::{io, sync::Arc};
 use windows_sys::Win32::{Foundation::RECT, Graphics::Gdi::*};
 const MINT: u32 = 0x61ebcd;
 const WARM: u32 = 0xfffaf4;
@@ -268,13 +268,19 @@ fn stamp(ms: u64) -> String {
 }
 pub fn render_music(p: &Page, clock: &str, options: Settings) -> io::Result<Vec<u8>> {
     let mut d = Canvas::new()?;
-    backdrop(&mut d, p);
+    draw_static(&mut d, p, clock);
+    draw_progress(&mut d, p);
+    finish(d, options)
+}
+
+fn draw_static(d: &mut Canvas, p: &Page, clock: &str) {
+    backdrop(d, p);
     for (i, h) in [10, 20, 28, 16, 22].into_iter().enumerate() {
         let h = if p.playing { h } else { 4 };
         d.rect(312 + i as i32 * 6, 45 - h / 2, 4, h, MINT);
     }
     label(
-        &d,
+        d,
         [352, 45, 101],
         21,
         700,
@@ -286,12 +292,15 @@ pub fn render_music(p: &Page, clock: &str, options: Settings) -> io::Result<Vec<
     } else {
         format!("{}   /   {}", p.title, p.artist)
     };
-    label(&d, [466, 45, 309], 24, 600, FG, &name);
-    label(&d, [789, 45, 60], 17, 600, 0xaabdbd, p.lyrics.timing());
-    label(&d, [858, 45, 90], 23, 600, FG, clock);
-    lyric_area(&d, p);
+    label(d, [466, 45, 309], 24, 600, FG, &name);
+    label(d, [789, 45, 60], 17, 600, 0xaabdbd, p.lyrics.timing());
+    label(d, [858, 45, 90], 23, 600, FG, clock);
+}
+
+fn draw_progress(d: &mut Canvas, p: &Page) {
+    lyric_area(d, p);
     label(
-        &d,
+        d,
         [312, 311, 80],
         18,
         500,
@@ -307,7 +316,7 @@ pub fn render_music(p: &Page, clock: &str, options: Settings) -> io::Result<Vec<
     } else {
         "--:--".into()
     };
-    label(&d, [877, 311, 78], 18, 500, FG, &total);
+    label(d, [877, 311, 78], 18, 500, FG, &total);
     d.rect(393, 310, 464, 4, 0x494650);
     if p.duration > 0 {
         let w = p.progress_pixels();
@@ -317,9 +326,110 @@ pub fn render_music(p: &Page, clock: &str, options: Settings) -> io::Result<Vec<
             d.rect(393 + w - r, 312 + y, 2 * r + 1, 1, MINT)
         }
     }
-    finish(d, options)
 }
 
+// The cover and controls end before x=312. Below the header (y=74)
+// the only background under the lyrics and timeline is the horizontal gradient.
+const PROGRESS_ORIGIN: (usize, usize) = (312, 74);
+
+#[derive(Default)]
+pub struct MusicRenderer(Option<CachedPage>);
+struct CachedPage {
+    canvas: Canvas,
+    frame: Vec<u8>,
+    page: Page,
+    clock: String,
+    options: Settings,
+}
+impl MusicRenderer {
+    pub fn render(&mut self, p: &Page, clock: &str, options: Settings) -> io::Result<&[u8]> {
+        let full = self.0.as_ref().is_none_or(|c| {
+            c.clock != clock
+                || c.options != options
+                || c.page.title != p.title
+                || c.page.artist != p.artist
+                || c.page.playing != p.playing
+                || !Arc::ptr_eq(&c.page.cover, &p.cover)
+                || !Arc::ptr_eq(&c.page.lyrics, &p.lyrics)
+        });
+        let c = match &mut self.0 {
+            Some(c) => c,
+            slot @ None => slot.insert(CachedPage {
+                canvas: Canvas::new()?,
+                frame: vec![0; 960 * 360 * 3],
+                page: Page::default(),
+                clock: String::new(),
+                options,
+            }),
+        };
+        if full {
+            draw_static(&mut c.canvas, p, clock);
+            clock.clone_into(&mut c.clock);
+            c.options = options;
+            c.page = p.clone();
+        } else {
+            if c.page.same_frame(p) {
+                return Ok(&c.frame);
+            }
+            let (left, top) = PROGRESS_ORIGIN;
+            let (gradient, rows) = c.canvas.pixels().split_at_mut(1920);
+            for row in rows.chunks_exact_mut(1920).skip(top * 2 - 1) {
+                row[left * 2..].copy_from_slice(&gradient[left * 2..]);
+            }
+            c.page.position = p.position;
+            c.page.duration = p.duration;
+            c.page.estimated = p.estimated;
+            c.page.loading = p.loading;
+        }
+        draw_progress(&mut c.canvas, p);
+        pack(
+            &mut c.canvas,
+            options,
+            &mut c.frame,
+            if full { (0, 0) } else { PROGRESS_ORIGIN },
+        );
+        Ok(&c.frame)
+    }
+}
+
+#[test]
+fn cache_preserves_pixels_through_transitions() {
+    let mut renderer = MusicRenderer::default();
+    let mut p = Page::demo();
+    let mut settings = Settings::default();
+    let mut clock = "23:59";
+    for (i, position) in [
+        87750, 87950, 88100, 88100, 91300, 95200, 95900, 96200, 97000, 97050, 98000, 0, 50, 100,
+        150, 200,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        p.position = position;
+        match i {
+            4 => p.cover = vec![130; 460 * 460 * 4].into(),
+            5 => settings.flip = true,
+            7 => settings.brightness = 47,
+            8 => clock = "00:00",
+            9 => p.playing = false,
+            10 => p.playing = true,
+            11 => {
+                p.title = "另一首歌".into();
+                p.artist.clear();
+                p.lyrics = Arc::default();
+                p.loading = true;
+            }
+            12 => p.loading = false,
+            13 => p.duration = 0,
+            14 => p.estimated = true,
+            15 => p.cover = Arc::default(),
+            _ => {}
+        }
+        let expected = render_music(&p, clock, settings).unwrap();
+        let actual = renderer.render(&p, clock, settings).unwrap();
+        assert!(actual == expected, "frame {i} differs from full redraw");
+    }
+}
 #[test]
 fn sweep_pixels() {
     let mut song = Page::demo();
@@ -359,10 +469,13 @@ fn music_frames() {
         }
     }
     let start = std::time::Instant::now();
+    let mut renderer = MusicRenderer::default();
     for n in 0..60 {
         page.position = 87000 + n * 50;
-        let frame = render_music(&page, "21:36", Settings::default()).unwrap();
-        stream.submit(&mut Sink, &frame).unwrap();
+        let frame = renderer
+            .render(&page, "21:36", Settings::default())
+            .unwrap();
+        stream.submit(&mut Sink, frame).unwrap();
     }
     eprintln!(
         "Render and packet encoding per frame: {:?}",

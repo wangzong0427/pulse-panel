@@ -90,6 +90,19 @@ impl Drop for Handle {
 fn check_owner() -> Result<()> {
     check_process("MythCool.exe")
 }
+// Opening the device still checks ownership before and after claiming it.
+// During playback, don't take a system-wide process snapshot for every lyric frame.
+fn check_owner_if_due(
+    last: &mut Instant,
+    now: Instant,
+    check: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if now.duration_since(*last) >= Duration::from_secs(1) {
+        check()?;
+        *last = now;
+    }
+    Ok(())
+}
 fn check_process(target: &str) -> Result<()> {
     unsafe {
         let h = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -478,10 +491,12 @@ fn stream(
         return Ok(());
     }
     let mut u = Usb::open()?;
+    let mut last_check = Instant::now();
     let Ok(first) = rx.recv() else { return Ok(()) };
     if stop.load(Ordering::Acquire) || tx.send(Event::Initializing).is_err() {
         return Ok(());
     }
+    check_owner_if_due(&mut last_check, Instant::now(), check_owner)?;
     let mut stream = Stream::default();
     if let Err(e) = u
         .hid
@@ -498,7 +513,7 @@ fn stream(
     log("机箱屏已连接，首帧已提交");
     let touch = crate::touch::listen(hwnd);
     let result = send_frames(rx, stop, first, |frame| {
-        check_owner()?;
+        check_owner_if_due(&mut last_check, Instant::now(), check_owner)?;
         stream
             .submit(&mut u, frame)
             .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e))
@@ -557,6 +572,23 @@ fn start(rx: Receiver<Vec<u8>>, tx: Sender<Event>, hwnd: usize, stop: &AtomicBoo
     } else {
         log("连接线程已释放设备");
     }
+}
+#[test]
+fn process_guard_is_throttled_and_still_propagates_conflicts() {
+    let start = Instant::now();
+    let mut last = start;
+    let mut checks = 0;
+    for i in 1..=59 {
+        check_owner_if_due(&mut last, start + Duration::from_millis(i * 50), || {
+            checks += 1;
+            Ok(())
+        })
+        .unwrap();
+    }
+    assert_eq!(checks, 2);
+    let conflict = start + Duration::from_secs(3);
+    assert!(check_owner_if_due(&mut last, conflict, || Err(err("conflict"))).is_err());
+    assert_eq!(last, start + Duration::from_secs(2));
 }
 #[test]
 fn stop_completes_current_frame_and_discards_pending_frame() {

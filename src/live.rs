@@ -145,6 +145,15 @@ fn append(h: &mut Vec<u8>, v: Option<u8>) -> Vec<u8> {
 }
 impl Metrics for Live {
     fn sample(&mut self) -> Snapshot {
+        self.collect(|| {})
+    }
+}
+impl Live {
+    // Run only on the sampling thread. Keep the one-shot snapshot path fast.
+    pub fn sample_staggered(&mut self) -> Snapshot {
+        self.collect(|| std::thread::sleep(std::time::Duration::from_millis(50)))
+    }
+    fn collect(&mut self, gap: impl Fn()) -> Snapshot {
         let t = ticks();
         let load = self.prev.zip(t).and_then(|((i0, t0), (i, t))| {
             let dt = t.checked_sub(t0)?;
@@ -154,8 +163,24 @@ impl Metrics for Live {
             Some((100 * dt.saturating_sub(i.saturating_sub(i0)) / dt) as u8)
         });
         self.prev = t;
-        let gpu = |k| self.gpu.as_ref()?.query(k);
-        let g = gpu(3).map(|v| v.min(100) as u8);
+        let cpu = Sensor {
+            temp: crate::temperature::read(),
+            watts: self.meter.as_mut().and_then(|m| m.read()),
+            load,
+            mhz: frequency(),
+            history: append(&mut self.cpu_hist, load),
+        };
+        gap();
+        let query = |k| self.gpu.as_ref()?.query(k);
+        let g = query(3).map(|v| v.min(100) as u8);
+        let gpu = Sensor {
+            temp: query(0).map(|v| v as u8),
+            watts: query(1).map(|v| ((v + 500) / 1000) as u16),
+            mhz: query(2).map(|v| v as u16),
+            load: g,
+            history: append(&mut self.gpu_hist, g),
+        };
+        gap();
         let mut time = SYSTEMTIME::default();
         let mut mem = MEMORYSTATUSEX {
             dwLength: size_of::<MEMORYSTATUSEX>() as u32,
@@ -171,20 +196,8 @@ impl Metrics for Live {
             "", "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
         ][time.wMonth as usize];
         Snapshot {
-            cpu: Sensor {
-                temp: crate::temperature::read(),
-                watts: self.meter.as_mut().and_then(|m| m.read()),
-                load,
-                mhz: frequency(),
-                history: append(&mut self.cpu_hist, load),
-            },
-            gpu: Sensor {
-                temp: gpu(0).map(|v| v as u8),
-                watts: gpu(1).map(|v| ((v + 500) / 1000) as u16),
-                mhz: gpu(2).map(|v| v as u16),
-                load: g,
-                history: append(&mut self.gpu_hist, g),
-            },
+            cpu,
+            gpu,
             memory_gb: (
                 ((mem.ullTotalPhys - mem.ullAvailPhys) as f32 / gb),
                 mem.ullTotalPhys as f32 / gb,
