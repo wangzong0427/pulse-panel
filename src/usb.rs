@@ -1,10 +1,12 @@
 //! VK03 only. HID feature reports and libusb-win32 bulk transport.
 //! Protocol references and hardware identifiers are in outputs/protocol.md.
+mod diagnostics;
 use pulse_panel::transport::{Panel, Stream};
 use std::{
     io::{self, Write},
     ptr::{null, null_mut},
     sync::{
+        Arc,
         atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, Sender},
     },
@@ -17,6 +19,63 @@ use windows_sys::Win32::{
     System::{Diagnostics::ToolHelp::*, LibraryLoader::*},
 };
 type Result<T> = io::Result<T>;
+pub enum Event {
+    Initializing,
+    Connected,
+    Failed(io::Error),
+}
+
+// The UI closes the frame queue after requesting cancellation. Finish any
+// in-flight packet (including its HID trigger), but never drain queued frames.
+pub struct Worker {
+    stopping: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<()>,
+}
+impl Worker {
+    pub fn spawn(rx: Receiver<Vec<u8>>, tx: Sender<Event>, hwnd: usize) -> Self {
+        let stopping = Arc::new(AtomicBool::new(false));
+        let flag = stopping.clone();
+        let thread = std::thread::spawn(move || start(rx, tx, hwnd, &flag));
+        Self { stopping, thread }
+    }
+    pub fn stop(&self) {
+        self.stopping.store(true, Ordering::Release);
+    }
+    pub fn wait(&self, ms: u32) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        unsafe { WaitForSingleObject(self.thread.as_raw_handle(), ms) == WAIT_OBJECT_0 }
+    }
+}
+
+pub fn log(message: &str) {
+    if cfg!(test) {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let path = exe.with_extension("usb.log");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() >= 65536) {
+        let _ = std::fs::rename(&path, exe.with_extension("usb.previous.log"));
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let mut t = SYSTEMTIME::default();
+        unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t) };
+        let _ = writeln!(
+            file,
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}  {message}",
+            t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds
+        );
+    }
+}
+fn unavailable(s: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::NotFound, s)
+}
 fn err(s: &str) -> io::Error {
     io::Error::other(s)
 }
@@ -86,11 +145,11 @@ impl Hid {
             HidD_GetHidGuid(&mut guid);
             let mut n = 0;
             if CM_Get_Device_Interface_List_SizeW(&mut n, &guid, null(), 0) != 0 {
-                return Err(err("无法枚举 HID 接口"));
+                return Err(unavailable("无法枚举 HID 接口"));
             }
             let mut paths = vec![0u16; n as usize];
             if CM_Get_Device_Interface_ListW(&guid, null(), paths.as_mut_ptr(), n, 0) != 0 {
-                return Err(err("无法读取 HID 接口"));
+                return Err(unavailable("无法读取 HID 接口"));
             }
             let mut found = None;
             for path in paths.split(|&v| v == 0) {
@@ -152,7 +211,7 @@ impl Hid {
                     });
                 }
             }
-            found.ok_or_else(|| err("未找到可用的 VK03 HID 控制接口"))
+            found.ok_or_else(|| unavailable("未找到可用的 VK03 HID 控制接口"))
         }
     }
     pub(crate) fn report(&self, buf: &mut [u8; 65], stop: &Receiver<()>) -> Option<usize> {
@@ -299,8 +358,11 @@ struct Usb {
 impl Drop for Usb {
     fn drop(&mut self) {
         unsafe {
-            (self.release)(self.handle, 3);
-            (self.close)(self.handle);
+            let release = (self.release)(self.handle, 3);
+            let close = (self.close)(self.handle);
+            if release < 0 || close < 0 {
+                log(&format!("释放视频接口异常 release={release} close={close}"));
+            }
         }
     }
 }
@@ -331,8 +393,11 @@ impl Usb {
             let claim = api!("usb_claim_interface", Interface);
             let open = api!("usb_open", unsafe extern "C" fn(*mut Device) -> HANDLE);
             api!("usb_init", unsafe extern "C" fn())();
-            api!("usb_find_busses", unsafe extern "C" fn() -> i32)();
-            api!("usb_find_devices", unsafe extern "C" fn() -> i32)();
+            if api!("usb_find_busses", unsafe extern "C" fn() -> i32)() < 0
+                || api!("usb_find_devices", unsafe extern "C" fn() -> i32)() < 0
+            {
+                return Err(unavailable("libusb0 无法枚举 USB 设备"));
+            }
             let mut bus = api!("usb_get_busses", unsafe extern "C" fn() -> *mut Bus)();
             let mut target: *mut Device = null_mut();
             while !bus.is_null() {
@@ -350,7 +415,7 @@ impl Usb {
                 bus = (*bus).next;
             }
             if target.is_null() {
-                return Err(err("未找到 VK03 视频接口，请检查 USB 连接和驱动"));
+                return Err(unavailable(diagnostics::missing_video()));
             }
             let hid = Hid::open()?;
             let handle = open(target);
@@ -381,7 +446,7 @@ impl Write for Usb {
     fn write(&mut self, b: &[u8]) -> Result<usize> {
         let n = unsafe { (self.bulk)(self.handle, 4, b.as_ptr(), b.len() as i32, 1500) };
         if n <= 0 || n as usize > b.len() {
-            return Err(err("USB 帧传输失败"));
+            return Err(err(&format!("USB 帧传输失败（libusb0 返回 {n}）")));
         }
         Ok(n as usize)
     }
@@ -403,10 +468,18 @@ impl Panel for Usb {
         Ok(())
     }
 }
-fn stream(rx: &Receiver<Vec<u8>>, tx: &Sender<String>, hwnd: usize) -> Result<()> {
+fn stream(
+    rx: &Receiver<Vec<u8>>,
+    tx: &Sender<Event>,
+    hwnd: usize,
+    stop: &AtomicBool,
+) -> Result<()> {
+    if stop.load(Ordering::Acquire) {
+        return Ok(());
+    }
     let mut u = Usb::open()?;
     let Ok(first) = rx.recv() else { return Ok(()) };
-    if tx.send("已核对 MCVKC03，正在初始化…".into()).is_err() {
+    if stop.load(Ordering::Acquire) || tx.send(Event::Initializing).is_err() {
         return Ok(());
     }
     let mut stream = Stream::default();
@@ -419,26 +492,126 @@ fn stream(rx: &Receiver<Vec<u8>>, tx: &Sender<String>, hwnd: usize) -> Result<()
         let _ = u.hid.command(&[166, 5, 1], 0xc555, 20);
         return Err(e);
     }
-    let _ = tx.send("已连接 MCVKC03   ·   正在同步画面".into());
-    let _touch = crate::touch::listen(hwnd);
-    for frame in rx {
+    if stop.load(Ordering::Acquire) || tx.send(Event::Connected).is_err() {
+        return Ok(());
+    }
+    log("机箱屏已连接，首帧已提交");
+    let touch = crate::touch::listen(hwnd);
+    let result = send_frames(rx, stop, first, |frame| {
         check_owner()?;
-        stream.submit(&mut u, &frame)?;
+        stream
+            .submit(&mut u, frame)
+            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e))
+    });
+    // Release video first, even if the touch driver is slow to cancel a read.
+    drop(u);
+    drop(touch);
+    result
+}
+
+fn send_frames(
+    rx: &Receiver<Vec<u8>>,
+    stop: &AtomicBool,
+    mut previous: Vec<u8>,
+    mut submit: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    // Music and preview timers can fire together. Keep the newest frame
+    // and send a periodic refresh so a disconnected static panel is noticed.
+    let mut last = Instant::now();
+    while let Ok(mut frame) = rx.recv() {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        let delay = Duration::from_millis(40).saturating_sub(last.elapsed());
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+            if let Ok(newer) = rx.try_recv() {
+                frame = newer;
+            }
+        }
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        if last.elapsed() < Duration::from_secs(2) && frame == previous {
+            continue;
+        }
+        last = Instant::now();
+        submit(&frame)?;
+        previous = frame;
     }
     Ok(())
 }
-pub fn start(rx: Receiver<Vec<u8>>, tx: Sender<String>, hwnd: usize) {
+
+fn start(rx: Receiver<Vec<u8>>, tx: Sender<Event>, hwnd: usize, stop: &AtomicBool) {
     static BUSY: AtomicBool = AtomicBool::new(false);
     if BUSY.swap(true, Ordering::AcqRel) {
-        let _ = tx.send("连接尚未释放，请稍后重试".into());
+        let _ = tx.send(Event::Failed(err("连接尚未释放，请稍后重试")));
         return;
     }
-    let r = stream(&rx, &tx, hwnd);
+    log("开始检查机箱屏");
+    let r = stream(&rx, &tx, hwnd, stop);
     BUSY.store(false, Ordering::Release);
     if let Err(e) = r {
-        let _ = tx.send(format!("本地预览   ·   {e}"));
+        log(&format!("连接结束，{e}"));
+        let _ = tx.send(Event::Failed(e));
+    } else {
+        log("连接线程已释放设备");
     }
 }
+#[test]
+fn stop_completes_current_frame_and_discards_pending_frame() {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let stop = AtomicBool::new(false);
+    tx.send(vec![1]).unwrap();
+    let mut completed = Vec::new();
+    send_frames(&rx, &stop, vec![0], |bytes| {
+        assert_eq!(bytes, [1]);
+        tx.send(vec![2]).unwrap();
+        stop.store(true, Ordering::Release);
+        completed.push(bytes[0]);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(completed, [1]);
+}
+
+#[test]
+fn skip_duplicate_and_surface_write_failure() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send(vec![1]).unwrap();
+    drop(tx);
+    send_frames(&rx, &AtomicBool::new(false), vec![1], |_| {
+        panic!("duplicate frame")
+    })
+    .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send(vec![3]).unwrap();
+    drop(tx);
+    let result = send_frames(&rx, &AtomicBool::new(false), vec![1], |_| {
+        Err(err("write failed"))
+    });
+    assert!(result.is_err());
+}
+
+#[test]
+fn shutdown_wait_is_bounded_and_then_observes_release() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let stopping = Arc::new(AtomicBool::new(false));
+    let flag = stopping.clone();
+    let worker = Worker {
+        stopping,
+        thread: std::thread::spawn(move || {
+            rx.recv().unwrap();
+            assert!(flag.load(Ordering::Acquire));
+        }),
+    };
+    worker.stop();
+    assert!(!worker.wait(1));
+    tx.send(()).unwrap();
+    assert!(worker.wait(1500));
+    worker.thread.join().unwrap();
+}
+
 #[test]
 #[ignore = "requires VK03 touch device"]
 fn open_digitizer() {

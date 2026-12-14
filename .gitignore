@@ -2,6 +2,7 @@
 /work/
 *.bmp
 /outputs/*.ini
+/outputs/PulsePanel.usb*.log
 /outputs/*.exe
 /outputs/*.png
 /outputs/lyrics/cache/

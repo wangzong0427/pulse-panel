@@ -1,4 +1,7 @@
-use crate::shell;
+use crate::{
+    shell,
+    usb::{self, Event},
+};
 use pulse_panel::{
     display,
     live::Live,
@@ -9,6 +12,7 @@ use std::{
     io,
     ptr::{null, null_mut},
     sync::mpsc::{self, Receiver, SyncSender},
+    time::{Duration, Instant},
 };
 use windows_sys::{
     Win32::{
@@ -315,6 +319,29 @@ pub fn snapshot(p: &[u8], has_temp: bool) -> io::Result<()> {
         )
     }
 }
+enum LinkStatus {
+    Idle,
+    Checking,
+    Initializing,
+    Connected,
+    Failed(String),
+}
+impl LinkStatus {
+    fn label(&self) -> &str {
+        match self {
+            Self::Idle => IDLE,
+            Self::Checking => "正在检查机箱屏…",
+            Self::Initializing => "已核对 MCVKC03，正在初始化…",
+            Self::Connected => "已连接 MCVKC03   ·   正在同步画面",
+            Self::Failed(message) => message,
+        }
+    }
+}
+const READING_TEMP: &str = "正在读取技嘉主板 CPU 传感器…";
+const SLEEP: u8 = 1;
+const END_SESSION: u8 = 2;
+const RETRY_SECONDS: u8 = 30;
+const RESUME_DELAY: u8 = 2;
 struct App {
     hwnd: usize,
     music: pulse_panel::music::Monitor,
@@ -322,43 +349,150 @@ struct App {
     settings: Settings,
     live: Live,
     data: Snapshot,
-    status: String,
+    status: LinkStatus,
+    notice: Option<String>,
     saved: bool,
     startup: bool,
     tray: bool,
     taskbar: u32,
     retries: u8,
+    paused: u8,
+    last_recovery: Option<Instant>,
+    worker: Option<usb::Worker>,
     temp_pending: u8,
     dragging: bool,
-    link: Option<(SyncSender<Vec<u8>>, Receiver<String>)>,
+    link: Option<(SyncSender<Vec<u8>>, Receiver<Event>)>,
 }
 impl App {
     fn toggle_startup(&mut self) {
         match shell::toggle() {
             Ok(v) => self.startup = v,
-            Err(e) => self.status = format!("启动项设置失败  {e}"),
+            Err(e) => self.notice = Some(format!("启动项设置失败  {e}")),
         }
     }
+    fn wants_link(&self) -> bool {
+        self.link.is_some() || self.retries > 0
+    }
+    fn stop_link(&mut self) {
+        if let Some(worker) = &self.worker {
+            worker.stop();
+        }
+        self.link = None;
+    }
+    fn wait_for_release(&mut self, ms: u32) {
+        if let Some(worker) = &self.worker {
+            if worker.wait(ms) {
+                self.worker = None;
+            } else {
+                usb::log("等待 USB 线程释放超时");
+            }
+        }
+    }
+    fn pause(&mut self, reason: u8) {
+        if self.paused & reason != 0 {
+            return;
+        }
+        self.paused |= reason;
+        if self.wants_link() {
+            self.stop_link();
+            usb::log(if reason == SLEEP {
+                "即将休眠，停止送帧"
+            } else {
+                "会话即将结束，停止送帧"
+            });
+            // The first new attempt is two timer ticks after resume.
+            self.retries = RETRY_SECONDS + RESUME_DELAY;
+            self.status = LinkStatus::Checking;
+        }
+    }
+    fn resume(&mut self, reason: u8) {
+        if self.paused & reason == 0 {
+            return;
+        }
+        self.paused &= !reason;
+        if self.paused == 0 && self.wants_link() {
+            self.last_recovery = None;
+            usb::log("会话恢复，等待 USB 设备就绪");
+        }
+    }
+    fn start_link(&mut self) {
+        if self.paused != 0 || self.link.is_some() {
+            return;
+        }
+        self.notice = None;
+        if self.worker.as_ref().is_some_and(|w| !w.wait(0)) {
+            self.status = LinkStatus::Failed("正在等待上次 USB 连接释放，请稍后重试".into());
+            return;
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        let (st, sr) = mpsc::channel();
+        self.worker = Some(usb::Worker::spawn(rx, st, self.hwnd));
+        self.link = Some((tx, sr));
+        self.status = LinkStatus::Checking;
+    }
     fn switch_link(&mut self) {
-        if self.link.take().is_some() {
+        self.notice = None;
+        self.last_recovery = None;
+        if self.wants_link() {
             self.retries = 0;
-            self.status = IDLE.into()
+            self.stop_link();
+            self.wait_for_release(400);
+            self.status = LinkStatus::Idle;
         } else {
-            let (tx, rx) = mpsc::sync_channel(1);
-            let (st, sr) = mpsc::channel();
-            let hwnd = self.hwnd;
-            std::thread::spawn(move || crate::usb::start(rx, st, hwnd));
-            self.link = Some((tx, sr));
-            self.status = "正在检查机箱屏…".into();
+            self.start_link();
         }
     }
 
-    fn redraw(&mut self, h: HWND) {
-        if let Some((_, rx)) = &self.link {
-            while let Ok(s) = rx.try_recv() {
-                self.status = s;
+    fn poll_link(&mut self) {
+        while let Some((_, rx)) = &self.link {
+            match rx.try_recv() {
+                Ok(Event::Initializing) => self.status = LinkStatus::Initializing,
+                Ok(Event::Connected) => {
+                    self.retries = 0;
+                    self.status = LinkStatus::Connected;
+                }
+                Ok(Event::Failed(e)) => {
+                    if e.kind() == io::ErrorKind::ConnectionAborted
+                        && matches!(self.status, LinkStatus::Connected)
+                        && self
+                            .last_recovery
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
+                    {
+                        // A second drop within a minute must not spin through
+                        // hardware initialization indefinitely.
+                        self.last_recovery = Some(Instant::now());
+                        self.retries = RETRY_SECONDS + RESUME_DELAY;
+                        usb::log("传输中断，准备重新检查设备");
+                    } else if e.kind() != io::ErrorKind::NotFound {
+                        self.retries = 0;
+                    }
+                    let mode = if self.retries > 0 {
+                        "等待重连"
+                    } else {
+                        "本地预览"
+                    };
+                    self.status = LinkStatus::Failed(format!("{mode}   ·   {e}"));
+                    self.link = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.retries = 0;
+                    self.status = LinkStatus::Failed("本地预览   ·   机箱屏连接线程已退出".into());
+                    self.link = None;
+                }
             }
+            self.notice = None;
         }
+    }
+    fn retry_due(&mut self) -> bool {
+        if self.retries == 0 || self.paused != 0 {
+            return false;
+        }
+        self.retries -= 1;
+        self.link.is_none() && self.retries.is_multiple_of(5)
+    }
+    fn redraw(&mut self, h: HWND) {
+        self.poll_link();
         let frame = match &self.music.page {
             Some(page) => display::render_music(page, &self.data.clock, self.settings),
             None => display::render(&self.data, self.settings),
@@ -366,12 +500,8 @@ impl App {
         if let Ok(p) = frame {
             if !self.dragging
                 && let Some((tx, _)) = &self.link
-                && let Err(mpsc::TrySendError::Disconnected(_)) = tx.try_send(p.clone())
-                && let Some((_, rx)) = self.link.take()
             {
-                while let Ok(msg) = rx.try_recv() {
-                    self.status = msg;
-                }
+                let _ = tx.try_send(p.clone());
             }
             if unsafe { IsWindowVisible(h) } == 0 && self.tray {
                 return;
@@ -379,8 +509,10 @@ impl App {
             self.surface.draw(
                 &p,
                 self.settings,
-                &self.status,
-                self.link.is_some(),
+                self.notice
+                    .as_deref()
+                    .unwrap_or_else(|| self.status.label()),
+                self.wants_link(),
                 self.saved,
                 (
                     self.startup,
@@ -460,7 +592,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
             shell::TRAY => {
                 let choice = match l as u32 {
                     WM_LBUTTONUP => 1,
-                    WM_RBUTTONUP => shell::menu(h, (*ptr).link.is_some(), (*ptr).startup),
+                    WM_RBUTTONUP => shell::menu(h, (*ptr).wants_link(), (*ptr).startup),
                     _ => 0,
                 };
                 match choice {
@@ -501,6 +633,32 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
                     a.music.button(w as i32, l as i32, a.settings.flip);
                 }
             }
+            WM_QUERYENDSESSION => {
+                (*ptr).pause(END_SESSION);
+                return 1;
+            }
+            WM_ENDSESSION => {
+                if w != 0 {
+                    (*ptr).pause(END_SESSION);
+                    (*ptr).wait_for_release(1500);
+                } else {
+                    (*ptr).resume(END_SESSION);
+                }
+            }
+            WM_POWERBROADCAST => {
+                match w as u32 {
+                    PBT_APMSUSPEND => {
+                        (*ptr).pause(SLEEP);
+                        (*ptr).wait_for_release(1200);
+                    }
+                    PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND | PBT_APMRESUMECRITICAL => {
+                        (*ptr).resume(SLEEP)
+                    }
+                    _ => return DefWindowProcW(h, msg, w, l),
+                }
+                return 1;
+            }
+            WM_TIMER if (*ptr).paused != 0 => return 0,
             WM_TIMER if w == 2 => {
                 let a = &mut *ptr;
                 if (IsWindowVisible(h) == 0 || IsIconic(h) != 0) && a.link.is_none() {
@@ -516,18 +674,9 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
             }
             WM_TIMER if w == 1 => {
                 let a = &mut *ptr;
-                if a.retries > 0 {
-                    if a.status.contains("已连接") {
-                        a.retries = 0;
-                    } else {
-                        a.retries -= 1;
-                        if a.link.is_none()
-                            && a.retries.is_multiple_of(5)
-                            && (a.status.contains("未找到") || a.status.contains("无法枚举"))
-                        {
-                            a.switch_link();
-                        }
-                    }
+                a.poll_link();
+                if a.retry_due() {
+                    a.start_link();
                 }
                 if (IsWindowVisible(h) == 0 || IsIconic(h) != 0) && a.link.is_none() {
                     a.live.game.pause();
@@ -539,25 +688,29 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
                 if a.music.active() {
                     SetTimer(h, 2, 50, None);
                 }
-                if was_enabled && !a.live.game.active() {
-                    a.status = "游戏帧率采集已停止，请重新启用并允许管理员授权".into();
+                if was_enabled
+                    && !a.live.game.active()
+                    && !matches!(a.status, LinkStatus::Failed(_))
+                {
+                    a.notice = Some("游戏帧率采集已停止，请重新启用并允许管理员授权".into());
                 }
                 if a.temp_pending > 0 {
                     a.temp_pending -= 1;
-                    if a.temp_pending == 0 && a.data.cpu.temp.is_none() {
-                        a.status =
-                            "未读取到 CPU 温度，请确认技嘉 EasyTune 服务正常运行后重试".into()
+                    if a.temp_pending == 0
+                        && a.data.cpu.temp.is_none()
+                        && (a.notice.as_deref() == Some(READING_TEMP)
+                            || !matches!(a.status, LinkStatus::Failed(_)))
+                    {
+                        a.notice = Some(
+                            "未读取到 CPU 温度，请确认技嘉 EasyTune 服务正常运行后重试".into(),
+                        );
                     }
                 }
                 if a.data.cpu.temp.is_some() {
                     a.temp_pending = 0;
                 }
-                if a.status.starts_with("正在读取技嘉") && a.data.cpu.temp.is_some() {
-                    a.status = if a.link.is_some() {
-                        "已连接 MCVKC03   ·   正在同步画面".into()
-                    } else {
-                        IDLE.into()
-                    };
+                if a.notice.as_deref() == Some(READING_TEMP) && a.data.cpu.temp.is_some() {
+                    a.notice = None;
                 }
                 a.redraw(h);
             }
@@ -566,12 +719,12 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
                 if a.live.game.active() {
                     a.live.game.stop();
                     a.data.fps = None;
-                    a.status = "已关闭游戏帧率监控".into();
+                    a.notice = Some("已关闭游戏帧率监控".into());
                 } else if let Err(e) = a.live.game.start(|| shell::start_fps(h, false)) {
                     a.live.game.stop();
-                    a.status = format!("帧率监控未启动  {e}");
+                    a.notice = Some(format!("帧率监控未启动  {e}"));
                 } else {
-                    a.status = "正在检测前台游戏   ·   再次点击可关闭帧率监控".into();
+                    a.notice = Some("正在检测前台游戏   ·   再次点击可关闭帧率监控".into());
                 }
                 a.redraw(h);
             }
@@ -581,10 +734,10 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
                     && (*ptr).data.cpu.temp.is_none() =>
             {
                 if let Err(e) = shell::start_sensor(h) {
-                    (*ptr).status = format!("温度读取未启动  {e}");
+                    (*ptr).notice = Some(format!("温度读取未启动  {e}"));
                 } else {
                     (*ptr).temp_pending = 15;
-                    (*ptr).status = "正在读取技嘉主板 CPU 传感器…".into();
+                    (*ptr).notice = Some(READING_TEMP.into());
                 }
                 (*ptr).redraw(h);
             }
@@ -634,6 +787,8 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
                 EndPaint(h, &ps);
             }
             WM_DESTROY => {
+                (*ptr).stop_link();
+                (*ptr).wait_for_release(1500);
                 shell::notify(h, false);
                 KillTimer(h, 1);
                 KillTimer(h, 2);
@@ -668,12 +823,16 @@ pub fn run() -> io::Result<()> {
             settings: Settings::load(),
             data: live.sample(),
             live,
-            status: IDLE.into(),
+            status: LinkStatus::Idle,
+            notice: None,
             saved: true,
             startup: shell::enabled(),
             tray: false,
             taskbar: 0,
             retries: 0,
+            paused: 0,
+            last_recovery: None,
+            worker: None,
             temp_pending: 0,
             dragging: false,
             link: None,
@@ -733,10 +892,10 @@ pub fn run() -> io::Result<()> {
         app.taskbar = RegisterWindowMessageW(w!("TaskbarCreated"));
         app.tray = shell::notify(h, true);
         if tray_start {
-            app.retries = 30;
+            app.retries = RETRY_SECONDS;
         }
         if tray_start || std::env::args().nth(1).as_deref() == Some("--connect") {
-            app.switch_link();
+            app.start_link();
             app.redraw(h);
         }
         if !tray_start || !app.tray {
@@ -766,7 +925,10 @@ pub fn run() -> io::Result<()> {
         {
             Ok(()) if need_temperature => app.temp_pending = 15,
             Ok(()) => {}
-            Err(e) => app.status = format!("监控未启动，可点击上方按钮重试  {e}"),
+            Err(e) if !matches!(app.status, LinkStatus::Failed(_)) => {
+                app.notice = Some(format!("监控未启动，可点击上方按钮重试  {e}"))
+            }
+            Err(_) => {}
         }
         app.redraw(h);
         let mut msg = MSG::default();
@@ -781,25 +943,114 @@ pub fn run() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn controls() {
-        let mut a = App {
+    fn test_app() -> App {
+        App {
             surface: Surface::new().unwrap(),
             hwnd: 0,
             music: Default::default(),
             settings: Settings::default(),
             data: pulse_panel::metrics::Demo.sample(),
             live: Live::default(),
-            status: String::new(),
+            status: LinkStatus::Idle,
+            notice: None,
             saved: true,
             startup: shell::enabled(),
             tray: false,
             taskbar: 0,
             retries: 0,
+            paused: 0,
+            last_recovery: None,
+            worker: None,
             temp_pending: 0,
             dragging: false,
             link: None,
-        };
+        }
+    }
+    #[test]
+    fn suspend_and_cancelled_shutdown_restore_only_requested_links() {
+        let mut a = test_app();
+        a.pause(SLEEP);
+        a.resume(SLEEP);
+        assert!(!a.wants_link());
+        let (frames, rx) = mpsc::sync_channel(1);
+        a.link = Some((frames, mpsc::channel().1));
+        a.pause(END_SESSION);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+        a.pause(SLEEP);
+        a.resume(END_SESSION);
+        assert!(!(0..40).any(|_| a.retry_due()));
+        a.resume(SLEEP);
+        assert!(!a.retry_due());
+        a.resume(SLEEP);
+        assert!(a.retry_due());
+        a.switch_link();
+        assert!(!a.wants_link());
+        assert!(!(0..40).any(|_| a.retry_due()));
+    }
+
+    #[test]
+    fn recover_a_transient_loss_but_stop_a_reconnect_loop() {
+        let mut a = test_app();
+        for first in [true, false] {
+            let (tx, rx) = mpsc::channel();
+            a.link = Some((mpsc::sync_channel(1).0, rx));
+            tx.send(Event::Connected).unwrap();
+            tx.send(Event::Failed(io::ErrorKind::ConnectionAborted.into()))
+                .unwrap();
+            a.poll_link();
+            assert!(a.link.is_none());
+            assert_eq!(a.wants_link(), first);
+            assert!(!a.retry_due());
+            assert_eq!(a.retry_due(), first);
+        }
+    }
+
+    #[test]
+    fn retry_uses_usb_result_even_when_notice_changes() {
+        let mut a = test_app();
+        a.retries = 30;
+        let (tx, rx) = mpsc::channel();
+        a.link = Some((mpsc::sync_channel(1).0, rx));
+        tx.send(Event::Failed(io::Error::new(
+            io::ErrorKind::NotFound,
+            "USB 代码 43",
+        )))
+        .unwrap();
+        a.poll_link();
+        assert!(a.link.is_none());
+        a.notice = Some(READING_TEMP.into());
+        let due: Vec<_> = (1..=35).filter(|_| a.retry_due()).collect();
+        assert_eq!(due, [5, 10, 15, 20, 25, 30]);
+        assert!(a.status.label().contains("代码 43"));
+    }
+
+    #[test]
+    fn stop_retries_on_success_permanent_error_or_manual_disconnect() {
+        let mut a = test_app();
+        for result in [
+            Some(Event::Connected),
+            Some(Event::Failed(io::Error::other("型号不匹配"))),
+            None,
+        ] {
+            a.retries = 26;
+            let (tx, rx) = mpsc::channel();
+            a.link = Some((mpsc::sync_channel(1).0, rx));
+            if let Some(event) = result {
+                tx.send(event).unwrap();
+                a.poll_link();
+            } else {
+                a.switch_link();
+            }
+            assert_eq!(a.retries, 0);
+            assert!(!a.retry_due());
+        }
+    }
+    #[test]
+    fn controls() {
+        let mut a = test_app();
         a.click(192, 640);
         a.click(601, 635);
         a.click(749, 638);

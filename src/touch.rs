@@ -2,9 +2,21 @@ use pulse_panel::protocol::contact;
 use std::sync::mpsc;
 use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 pub const PRESS: u32 = WM_APP + 22;
-pub fn listen(hwnd: usize) -> mpsc::Sender<()> {
+pub struct Listener {
+    stop: mpsc::Sender<()>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+impl Drop for Listener {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+pub fn listen(hwnd: usize) -> Listener {
     let (tx, stop) = mpsc::channel();
-    std::thread::spawn(move || {
+    let thread = std::thread::spawn(move || {
         let Ok(hid) = crate::usb::Hid::device(true) else {
             return;
         };
@@ -21,7 +33,10 @@ pub fn listen(hwnd: usize) -> mpsc::Sender<()> {
             }
         }
     });
-    tx
+    Listener {
+        stop: tx,
+        thread: Some(thread),
+    }
 }
 #[derive(Default)]
 pub struct Touch {
